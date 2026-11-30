@@ -1739,7 +1739,7 @@ namespace laps {
         return matched_ns;
     }
 
-    quicr::Reply<std::vector<quicr::TrackNamespace>, quicr::RequestErrorCode> ClientManager::SubscribeTracksReceived(
+    quicr::Reply<void, quicr::RequestErrorCode> ClientManager::SubscribeTracksReceived(
       const std::shared_ptr<quicr::Session>& session,
       const quicr::TrackNamespace& prefix_namespace,
       const quicr::SubscribeNamespaceAttributes& attributes)
@@ -1783,15 +1783,34 @@ namespace laps {
 
         ranks_it->second->AddNamespaceHandler(handler);
 
-        std::vector<quicr::TrackNamespace> matched_ns;
+        // The session only sends REQUEST_OK. Fan out namespaces already announced under this prefix; a later
+        // announcement reaches this subscriber through FanoutPublishNamespace.
+        if (session != nullptr) {
+            for (const auto& [key, _] : state_.pub_namespace_active) {
+                const auto& track_namespace = key.first;
+                if (!config_.allow_self && key.second == connection_handle) {
+                    continue;
+                }
 
-        // TODO: Fix O(prefix namespaces) matching
-        for (const auto& [key, _] : state_.pub_namespace_active) {
-            // Add matching announced namespaces to vector without duplicates
-            const auto prefix_match = prefix_namespace.IsPrefixOf(key.first);
-            if ((prefix_match == std::partial_ordering::less || prefix_match == std::partial_ordering::equivalent) &&
-                (matched_ns.empty() || matched_ns.back() != key.first)) {
-                matched_ns.push_back(key.first);
+                const auto prefix_match = prefix_namespace.IsPrefixOf(track_namespace);
+                if (prefix_match != std::partial_ordering::less &&
+                    prefix_match != std::partial_ordering::equivalent) {
+                    continue;
+                }
+
+                auto [fan_it, inserted] = fanout_namespaces_.try_emplace({ track_namespace, connection_handle });
+                if (!inserted) {
+                    continue;
+                }
+
+                fan_it->second = quicr::PublishNamespaceHandler::Create(track_namespace);
+                session->PublishNamespace(fan_it->second);
+
+                SPDLOG_LOGGER_DEBUG(LOGGER,
+                                    "Publish namespace fanned out to subscribe tracks connection handle: {} for "
+                                    "namespace hash: {}",
+                                    connection_handle,
+                                    quicr::TrackHash({ track_namespace, {} }).track_namespace_hash);
             }
         }
 
@@ -1838,7 +1857,7 @@ namespace laps {
             }
         }
 
-        return matched_ns;
+        return {};
     }
 
     void ClientManager::UnsubscribeNamespaceReceived(const std::shared_ptr<quicr::Session>& session,
@@ -2524,17 +2543,13 @@ namespace laps {
                              { largest_location->group, std::nullopt });
     }
 
-    quicr::Reply<void, quicr::FetchErrorCode> ClientManager::FetchCancelReceived(
-      const std::shared_ptr<quicr::Session>& session,
-      uint64_t request_id)
+    void ClientManager::FetchCancelReceived(const std::shared_ptr<quicr::Session>& session, uint64_t request_id)
     {
         const auto connection_handle = ConnectionHandle(session);
         SPDLOG_INFO("Canceling fetch for connection_handle: {} request_id: {}", connection_handle, request_id);
 
         if (stop_fetch_.count({ connection_handle, request_id }) == 0)
             stop_fetch_[{ connection_handle, request_id }] = true;
-
-        return {};
     }
 
     bool ClientManager::NotifyPeeringSubscribe(const quicr::FullTrackName& track_full_name,

@@ -315,7 +315,7 @@ namespace laps {
           const std::shared_ptr<quicr::Session>& session,
           const quicr::SetupAttributes& setup_attributes) override;
 
-        quicr::Reply<std::vector<quicr::TrackNamespace>, quicr::RequestErrorCode> SubscribeTracksReceived(
+        quicr::Reply<void, quicr::RequestErrorCode> SubscribeTracksReceived(
           const std::shared_ptr<quicr::Session>& session,
           const quicr::TrackNamespace& prefix_namespace,
           const quicr::SubscribeNamespaceAttributes& attributes) override;
@@ -371,8 +371,7 @@ namespace laps {
           const quicr::FullTrackName& track_full_name,
           const quicr::JoiningFetchAttributes& attributes) override;
 
-        quicr::Reply<void, quicr::FetchErrorCode> FetchCancelReceived(const std::shared_ptr<quicr::Session>& session,
-                                                                      std::uint64_t request_id) override;
+        void FetchCancelReceived(const std::shared_ptr<quicr::Session>& session, std::uint64_t request_id) override;
 
         // -- quicr::SessionManager::Callbacks ------------------------------------------------------
 
