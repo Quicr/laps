@@ -58,6 +58,7 @@ doctest_discover_tests(relay_health_check_test)
 add_executable(laps_integration_test
         main.cc
         integration/subscribe_namespace.cc
+        integration/subscribe_tracks.cc
 )
 target_link_libraries(laps_integration_test PRIVATE laps doctest::doctest)
 target_compile_options(laps_integration_test
