@@ -741,6 +741,10 @@ namespace laps {
             peer_manager_.Announce(ToPeeringTrack({ track_namespace, {} }),
                                    moq::fabric::Announcement::kNamespace,
                                    moq::fabric::Encoding::kMoqt18);
+        } else {
+            // The namespace arrived from a peer. Subscribers that connected before it have no publisher
+            // session to join, so attach them to the peered receive handler now.
+            AttachExistingSubscribersToPeer(track_namespace);
         }
 
         NotifySubscribeNamespaces(track_namespace, connection_handle, false);
@@ -2898,11 +2902,22 @@ namespace laps {
             DampenOrUpdateTrackSubscription(it->second, attrs.new_group_request_id.has_value() || sub_from_peer);
         }
 
-        // Subscribe to announcer if announcer is active
+        // Subscribe to announcer if announcer is active. A namespace learned from a peer has no
+        // local connection, so it cannot be subscribed over QUIC. Those bytes arrive through
+        // peering and need a receive handler of their own.
+        bool matched_peered_namespace = false;
+        bool have_local_publisher = false;
         for (auto& [key, track_aliases] : state_.pub_namespace_active) {
-            if (!key.first.HasSamePrefix(track_full_name.name_space) || !key.second) {
+            if (!key.first.HasSamePrefix(track_full_name.name_space)) {
                 continue;
             }
+
+            if (!key.second) {
+                matched_peered_namespace = true;
+                continue;
+            }
+
+            have_local_publisher = true;
 
             // if we have already forwarded subscription for the track alias
             // don't forward unless we have expired the refresh period
@@ -2933,6 +2948,78 @@ namespace laps {
                 if (pub_handler_it != state_.pub_subscribes.end()) {
                     DampenOrUpdateTrackSubscription(pub_handler_it->second, attrs.new_group_request_id.has_value());
                 }
+            }
+        }
+
+        if (matched_peered_namespace && !have_local_publisher &&
+            !state_.pub_subscribes.contains({ th.track_fullname_hash, 0 })) {
+            EnsurePeerReceiveHandler(track_full_name, th, connection_handle, request_id, attrs);
+        }
+    }
+
+    void ClientManager::EnsurePeerReceiveHandler(const quicr::FullTrackName& track_full_name,
+                                                 const quicr::TrackHash& th,
+                                                 std::uint64_t connection_handle,
+                                                 std::uint64_t request_id,
+                                                 const quicr::SubscribeAttributes& attrs)
+    {
+        auto peer_it = state_.pub_subscribes.find({ th.track_fullname_hash, 0 });
+        if (peer_it != state_.pub_subscribes.end()) {
+            if (peer_it->second) {
+                peer_it->second->AddSubscriber(
+                  connection_handle, request_id, attrs.priority, attrs.delivery_timeout, attrs.start_location);
+            }
+            return;
+        }
+
+        SPDLOG_LOGGER_INFO(LOGGER,
+                           "Receiving peered track alias: {} for connection handle: {} tfn: {} ({})",
+                           th.track_fullname_hash,
+                           connection_handle,
+                           track_full_name.NamespaceStr(),
+                           track_full_name.NameStr());
+
+        auto sub_track_h = std::make_shared<SubscribeTrackHandler>(track_full_name,
+                                                                   0,
+                                                                   attrs.group_order,
+                                                                   *this,
+                                                                   config_.tick_service_,
+                                                                   true);
+        sub_track_h->SetTrackAlias(th.track_fullname_hash);
+        sub_track_h->SetFromPeer();
+        if (attrs.delivery_timeout.count() != 0) {
+            sub_track_h->SetDeliveryTimeout(attrs.delivery_timeout);
+        }
+
+        sub_track_h->AddSubscriber(
+          connection_handle, request_id, attrs.priority, attrs.delivery_timeout, attrs.start_location);
+        state_.pub_subscribes[{ th.track_fullname_hash, 0 }] = sub_track_h;
+    }
+
+    void ClientManager::AttachExistingSubscribersToPeer(const quicr::TrackNamespace& track_namespace)
+    {
+        for (const auto& [ns, sub_tracks] : state_.subscribe_active_) {
+            if (!ns.first.HasSamePrefix(track_namespace) || sub_tracks.empty()) {
+                continue;
+            }
+
+            for (const auto& sub_info : sub_tracks) {
+                const auto sub_it = state_.subscribes.find({ sub_info.track_alias, sub_info.connection_handle });
+                if (sub_it == state_.subscribes.end()) {
+                    continue;
+                }
+
+                quicr::SubscribeAttributes attrs;
+                attrs.priority = sub_info.priority;
+                attrs.delivery_timeout = sub_info.delivery_timeout;
+                attrs.start_location = sub_info.start_location;
+                attrs.group_order = sub_it->second.group_order;
+
+                EnsurePeerReceiveHandler(sub_it->second.track_full_name,
+                                         quicr::TrackHash(sub_it->second.track_full_name),
+                                         sub_info.connection_handle,
+                                         sub_info.request_id,
+                                         attrs);
             }
         }
     }
