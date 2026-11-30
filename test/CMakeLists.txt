@@ -53,3 +53,36 @@ set_target_properties(relay_health_check_test
         CXX_STANDARD_REQUIRED YES
         CXX_EXTENSIONS ON)
 doctest_discover_tests(relay_health_check_test)
+
+# Integration tests
+add_executable(laps_integration_test
+        main.cc
+        integration/subscribe_namespace.cc
+)
+target_link_libraries(laps_integration_test PRIVATE laps doctest::doctest)
+target_compile_options(laps_integration_test
+        PRIVATE
+        $<$<OR:$<CXX_COMPILER_ID:Clang>,$<CXX_COMPILER_ID:AppleClang>,$<CXX_COMPILER_ID:GNU>>: -Wpedantic -Wextra -Wall>
+        $<$<CXX_COMPILER_ID:MSVC>: >)
+set_target_properties(laps_integration_test
+        PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED YES
+        CXX_EXTENSIONS ON)
+
+find_program(LAPS_OPENSSL_EXECUTABLE openssl REQUIRED)
+add_custom_command(
+        OUTPUT server-key.pem server-cert.pem
+        COMMAND ${LAPS_OPENSSL_EXECUTABLE} genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256
+                -out server-key.pem
+        COMMAND ${LAPS_OPENSSL_EXECUTABLE} req -new -x509 -sha256 -days 3650 -subj /CN=localhost
+                -addext subjectAltName=DNS:localhost,IP:127.0.0.1 -key server-key.pem -out server-cert.pem
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        COMMENT "Creating integration test certificate"
+        VERBATIM)
+add_custom_target(laps_integration_test_cert DEPENDS server-key.pem server-cert.pem)
+add_dependencies(laps_integration_test laps_integration_test_cert)
+
+doctest_discover_tests(laps_integration_test WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
+        ${CMAKE_CURRENT_SOURCE_DIR}/integration/ctest_properties.cmake)
