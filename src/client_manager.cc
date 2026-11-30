@@ -2257,6 +2257,10 @@ namespace laps {
         quicr::SubscribeResponse response;
         response.largest_location = largest;
         response.is_publisher_initiated = attrs.is_publisher_initiated;
+        // Zero means the subscription does not expire.
+        response.expires = std::chrono::milliseconds(0);
+        response.track_properties.Add(quicr::messages::ExtensionType::kDefaultPublisherPriority, 1);
+        response.track_properties.Add(quicr::messages::ExtensionType::kDynamicGroups, true);
         return response;
     }
 
