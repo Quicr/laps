@@ -11,11 +11,10 @@
 #include "fetch_handler.h"
 #include "peering_bridge.h"
 #include "publish_handler.h"
-#include "publish_namespace_handler.h"
 #include "subscribe_handler.h"
+#include "subscribe_tracks_fanout.h"
 
 #include <algorithm>
-#include <ranges>
 #include <set>
 #include <unordered_set>
 
@@ -92,7 +91,7 @@ namespace laps {
     void ClientManager::ReleaseTrackedHandlers()
     {
         std::vector<std::shared_ptr<SubscribeTrackHandler>> subscribe_handlers;
-        std::vector<std::shared_ptr<PublishNamespaceHandler>> namespace_handlers;
+        std::vector<std::shared_ptr<SubscribeTracksFanout>> namespace_handlers;
 
         {
             std::lock_guard _(state_.state_mutex);
@@ -235,14 +234,6 @@ namespace laps {
         }
     }
 
-    void ClientManager::PublishNamespace(std::uint64_t connection_handle,
-                                         std::shared_ptr<quicr::PublishNamespaceHandler> handler)
-    {
-        if (auto session = GetSession(connection_handle)) {
-            session->PublishNamespace(std::move(handler));
-        }
-    }
-
     void ClientManager::FetchTrack(std::uint64_t connection_handle, std::shared_ptr<quicr::FetchTrackHandler> handler)
     {
         if (auto session = GetSession(connection_handle)) {
@@ -362,59 +353,6 @@ namespace laps {
         return {};
     }
 
-    void ClientManager::FanoutPublishNamespace(const quicr::TrackNamespace& track_namespace,
-                                               std::uint64_t exclude_connection)
-    {
-        std::lock_guard state_lock(state_.state_mutex);
-        // TODO: Fix O(prefix namespaces) matching
-        for (const auto& [prefix, conns] : state_.subscribe_tracks) {
-            if (!prefix.HasSamePrefix(track_namespace)) {
-                continue;
-            }
-
-            for (const auto connection_handle : std::views::keys(conns)) {
-                if (connection_handle == exclude_connection) {
-                    continue;
-                }
-
-                auto session = GetSession(connection_handle);
-                if (session == nullptr) {
-                    continue;
-                }
-
-                auto [it, is_new] = fanout_namespaces_.try_emplace({ track_namespace, connection_handle });
-                if (!is_new) {
-                    continue;
-                }
-
-                it->second = quicr::PublishNamespaceHandler::Create(track_namespace);
-                session->PublishNamespace(it->second);
-
-                SPDLOG_LOGGER_DEBUG(LOGGER,
-                                    "Publish namespace fanned out to prefix subscriber connection handle: {} for "
-                                    "namespace hash: {}",
-                                    connection_handle,
-                                    quicr::TrackHash({ track_namespace, {} }).track_namespace_hash);
-            }
-        }
-    }
-
-    void ClientManager::FanoutPublishNamespaceDone(const quicr::TrackNamespace& track_namespace)
-    {
-        std::lock_guard state_lock(state_.state_mutex);
-        for (auto it = fanout_namespaces_.lower_bound({ track_namespace, 0 }); it != fanout_namespaces_.end();) {
-            if (it->first.first != track_namespace) {
-                break;
-            }
-
-            if (auto session = GetSession(it->first.second)) {
-                session->PublishNamespaceDone(it->second);
-            }
-
-            it = fanout_namespaces_.erase(it);
-        }
-    }
-
     void ClientManager::NotifySubscribeNamespaces(const quicr::TrackNamespace& track_namespace,
                                                   std::uint64_t exclude_connection,
                                                   bool done)
@@ -530,8 +468,6 @@ namespace laps {
         auto th = quicr::TrackHash({ track_namespace, {} });
 
         peer_manager_.Withdraw(ToPeeringTrack({ track_namespace, {} }), moq::fabric::Announcement::kNamespace);
-
-        FanoutPublishNamespaceDone(track_namespace);
 
         for (auto track_alias : state_.pub_namespace_active[{ track_namespace, connection_handle }]) {
             auto ptd = state_.pub_subscribes[{ track_alias, connection_handle }];
@@ -722,13 +658,6 @@ namespace laps {
         }
 
         state_.pub_namespace_active.try_emplace(std::make_pair(track_namespace, connection_handle));
-
-        /*
-         * The announcing connection is acknowledged by libquicr once this callback returns, which also mirrors
-         * the namespace back to a matching prefix subscription on that same connection. Every other prefix
-         * subscriber is the relay's own work.
-         */
-        FanoutPublishNamespace(track_namespace, connection_handle);
 
         if (connection_handle) {
             subscribe_to_publisher();
@@ -988,9 +917,6 @@ namespace laps {
                     consider(handle);
                 }
             }
-            for (const auto& [key, _] : fanout_namespaces_) {
-                consider(key.second);
-            }
             for (const auto& entry : notified_namespaces_) {
                 consider(entry.second);
             }
@@ -1042,9 +968,6 @@ namespace laps {
         }
 
         std::lock_guard state_lock(state_.state_mutex);
-        for (auto it = fanout_namespaces_.begin(); it != fanout_namespaces_.end();) {
-            it = it->first.second == connection_handle ? fanout_namespaces_.erase(it) : std::next(it);
-        }
         for (auto it = notified_namespaces_.begin(); it != notified_namespaces_.end();) {
             it = it->second == connection_handle ? notified_namespaces_.erase(it) : std::next(it);
         }
@@ -1072,7 +995,7 @@ namespace laps {
     }
 
     void ClientManager::InstallLocalAdminSubscribe(const quicr::TrackNamespace& prefix,
-                                                   const std::shared_ptr<PublishNamespaceHandler>& handler)
+                                                   const std::shared_ptr<SubscribeTracksFanout>& handler)
     {
         std::lock_guard lock(state_.state_mutex);
         auto [it, _] = state_.subscribe_tracks.try_emplace(prefix);
@@ -1110,7 +1033,6 @@ namespace laps {
             sizes.publish_subscribes_by_request = state_.pub_subscribes_by_req_id.size();
             sizes.subscribe_alias_by_request = state_.subscribe_alias_req_id.size();
             sizes.total_connections = state_.conn_state_metrics.size();
-            sizes.fanout_namespaces = fanout_namespaces_.size();
             sizes.notified_namespaces = notified_namespaces_.size();
             sizes.cache.enabled = !config_.disable_cache;
             sizes.cache.duration_ms = cache_duration_ms_;
@@ -1450,7 +1372,7 @@ namespace laps {
           publish_attributes.track_full_name.NamespaceStr(),
           publish_attributes.track_full_name.NameStr());
 
-        // PublishTrack within publish namespace handler if matched
+        // Start a downstream publication for each matching SUBSCRIBE_TRACKS interest.
         for (auto& [tn, conns] : state_.subscribe_tracks) {
             const auto prefix_match = tn.IsPrefixOf(publish_attributes.track_full_name.name_space);
 
@@ -1591,7 +1513,7 @@ namespace laps {
                     continue;
                 }
                 forwards = true;
-                sub_track_handler->AddSubscribeNamespace(ns_handler);
+                sub_track_handler->AddSubscribeTracksFanout(ns_handler);
             }
             if (forwards) {
                 has_subs = true;
@@ -1757,10 +1679,12 @@ namespace laps {
 
         auto [it, is_new] = state_.subscribe_tracks.try_emplace(prefix_namespace);
 
-        auto handler = PublishNamespaceHandler::Create(prefix_namespace, GetTickService());
-        PublishNamespace(connection_handle, handler);
-
-        auto [pub_it, _] = it->second.emplace(connection_handle, handler);
+        auto handler =
+          std::make_shared<SubscribeTracksFanout>(prefix_namespace, GetTickService(), connection_handle, session);
+        const auto [pub_it, inserted] = it->second.emplace(connection_handle, handler);
+        if (!inserted) {
+            return {};
+        }
 
         if (is_new) {
             SPDLOG_INFO(
@@ -1802,10 +1726,6 @@ namespace laps {
             if (prefix_match == std::partial_ordering::less || prefix_match == std::partial_ordering::equivalent) {
                 std::optional<quicr::messages::Location> largest_location = GetLargestAvailable(track_full_name);
 
-                /*
-                 * PublishTrack within the namespace handler determines if the track should be published or not
-                 * based on filters
-                 */
                 const auto pub_handler = PublishTrackHandler::Create(
                   track_full_name,
                   quicr::TrackMode::kStream,
@@ -1820,7 +1740,7 @@ namespace laps {
                     pub_handler->SetTrackAlias(pub_th.track_fullname_hash);
                 }
 
-                handler->AddSubscribeNamespace(pub_it->second);
+                handler->AddSubscribeTracksFanout(pub_it->second);
                 handler->SetTrackRanking(ranks_it->second);
                 pub_it->second->PublishTrack(pub_handler);
 
@@ -1858,7 +1778,7 @@ namespace laps {
                     connection_handle,
                     th.track_namespace_hash);
 
-        // Get the publish namespace handler by connection handle
+        // Find the downstream fan-out for this connection.
         auto pub_it = it->second.find(connection_handle);
         if (pub_it == it->second.end()) {
             if (it->second.empty()) {
@@ -1867,7 +1787,7 @@ namespace laps {
             return;
         }
 
-        // Loop through publishes and remove subscribe namespace
+        // Detach the fan-out from upstream publications.
         for (const auto& [ta_conn, handler] : state_.pub_subscribes) {
             if (!handler || (!config_.allow_self && ta_conn.second == connection_handle)) {
                 continue;
@@ -1876,13 +1796,14 @@ namespace laps {
             const auto& track_full_name = handler->GetFullTrackName();
             const bool ns_matched = prefix_namespace.HasSamePrefix(track_full_name.name_space);
             if (ns_matched) {
-                handler->RemoveSubscribeNamespace(pub_it->second);
+                handler->RemoveSubscribeTracksFanout(pub_it->second);
                 track_rankings_[th.track_namespace_hash]->RemoveNamespaceHandler(pub_it->second);
 
                 RemoveOrPausePublisherSubscribe(ta_conn.first);
             }
         }
 
+        pub_it->second->UnpublishTracks();
         it->second.erase(pub_it);
 
         if (it->second.empty()) {
@@ -1994,7 +1915,7 @@ namespace laps {
         const auto published_namespace = publisher_handler->GetFullTrackName().name_space;
         const auto pub_ta = publisher_handler->GetTrackAlias().value_or(0);
 
-        // UnPublishTrack within publish namespace handler if matched
+        // End the downstream publications for this track.
         for (auto& [tn, conns] : state_.subscribe_tracks) {
             const auto prefix_match = tn.IsPrefixOf(published_namespace);
 

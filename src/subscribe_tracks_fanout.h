@@ -1,18 +1,15 @@
 #pragma once
 
-#include "quicr/handlers/publish_namespace_handler.h"
 #include "quicr/handlers/publish_track_handler.h"
 #include "quicr/track_name.h"
 
 #include <map>
 
 namespace laps {
-    class PublishTrackHandler;
-
     /**
-     * @brief  Publish namespace handler
+     * @brief Downstream track publications and ranking for one SUBSCRIBE_TRACKS interest.
      */
-    class PublishNamespaceHandler : public quicr::PublishNamespaceHandler
+    class SubscribeTracksFanout
     {
       public:
         /**
@@ -25,8 +22,15 @@ namespace laps {
             uint64_t latest_tick_ms; // Latest tick value when last sampled
         };
 
-        PublishNamespaceHandler(const quicr::TrackNamespace& prefix, std::weak_ptr<quicr::Clock> tick_service);
-        ~PublishNamespaceHandler() override;
+        SubscribeTracksFanout(const quicr::TrackNamespace& prefix,
+                              std::weak_ptr<quicr::Clock> tick_service,
+                              std::uint64_t connection_id,
+                              std::weak_ptr<quicr::Session> session);
+
+        virtual ~SubscribeTracksFanout() = default;
+
+        const quicr::TrackNamespace& GetPrefix() const { return prefix_; }
+        std::uint64_t GetConnectionId() const { return connection_id_; }
 
         std::uint64_t PublishTracksCount() const { return published_tracks_.size(); }
 
@@ -45,14 +49,10 @@ namespace laps {
           uint64_t subgroup_id,
           std::shared_ptr<const std::vector<uint8_t>> data);
 
-        /// Publish a track under this namespace. The session sends PUBLISH; this handler retains the track for fanout.
+        /// Publish a track under this namespace. The session sends PUBLISH;
         virtual void PublishTrack(std::shared_ptr<quicr::PublishTrackHandler> handler);
         void UnpublishTrack(std::uint64_t track_alias);
-
-        static auto Create(const quicr::TrackNamespace& prefix, std::weak_ptr<quicr::Clock> tick_service)
-        {
-            return std::shared_ptr<PublishNamespaceHandler>(new PublishNamespaceHandler(prefix, tick_service));
-        }
+        void UnpublishTracks();
 
         /**
          * @brief Updates the track ranking
@@ -85,6 +85,10 @@ namespace laps {
         virtual bool ForwardsPublishedTracks() const { return true; }
 
       private:
+        const quicr::TrackNamespace prefix_;
+        const std::uint64_t connection_id_;
+        const std::weak_ptr<quicr::Session> session_;
+
         uint64_t max_tracks_selected_{ 1 };       // Max tracks to select as candidate top-n
         uint64_t inactive_age_ms_{ 10000 };       // Age in ms of a track that is considered stale/inactive
         std::optional<uint64_t> property_type_;   // Property type to rank by

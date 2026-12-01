@@ -5,7 +5,7 @@
 #include "config.h"
 #include "peering_bridge.h"
 #include "publish_handler.h"
-#include "publish_namespace_handler.h"
+#include "subscribe_tracks_fanout.h"
 
 #include <quicr/handlers/forwarding_subscribe_track_handler.h>
 #include <quicr/messages/message_serialisation.h>
@@ -38,9 +38,9 @@ namespace laps {
         }
     }
 
-    void SubscribeTrackHandler::AddSubscribeNamespace(std::shared_ptr<PublishNamespaceHandler> handler)
+    void SubscribeTrackHandler::AddSubscribeTracksFanout(std::shared_ptr<SubscribeTracksFanout> handler)
     {
-        auto th = quicr::TrackHash(handler->GetFullTrackName());
+        auto th = quicr::TrackHash({ handler->GetPrefix(), {} });
         const auto it = sub_namespaces_[th.track_fullname_hash].find(handler->GetConnectionId());
         if (it != sub_namespaces_[th.track_fullname_hash].end()) {
             // Duplicate
@@ -52,15 +52,15 @@ namespace laps {
         auto prop = handler->GetPropertyType();
         if (!tracked_properties_value_.contains(prop)) {
             SPDLOG_INFO("Subscribe handler tracking property_type={} from namespace handler", prop);
-            tracked_properties_value_.emplace(prop, PublishNamespaceHandler::TrackPropertyValue{});
+            tracked_properties_value_.emplace(prop, SubscribeTracksFanout::TrackPropertyValue{});
         }
 
         ResumePublisher();
     }
 
-    void SubscribeTrackHandler::RemoveSubscribeNamespace(std::shared_ptr<PublishNamespaceHandler> handler)
+    void SubscribeTrackHandler::RemoveSubscribeTracksFanout(std::shared_ptr<SubscribeTracksFanout> handler)
     {
-        auto th = quicr::TrackHash(handler->GetFullTrackName());
+        auto th = quicr::TrackHash({ handler->GetPrefix(), {} });
 
         auto it = sub_namespaces_.find(th.track_fullname_hash);
         if (it != sub_namespaces_.end()) {
@@ -197,7 +197,7 @@ namespace laps {
                        conn_id = GetConnectionId(),
                        ticks = tick_service_.lock(),
                        ranking = track_ranking_.lock()](
-                        uint64_t prop, PublishNamespaceHandler::TrackPropertyValue& value, uint64_t recv_value) {
+                        uint64_t prop, SubscribeTracksFanout::TrackPropertyValue& value, uint64_t recv_value) {
             uint64_t cur_tick{ 0 };
             if (ticks != nullptr) {
                 cur_tick = ticks->Get().count() / 1000;
