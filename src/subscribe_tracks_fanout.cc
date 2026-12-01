@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024 Cisco Systems
 // SPDX-License-Identifier: BSD-2-Clause
 
-#include "publish_namespace_handler.h"
+#include "subscribe_tracks_fanout.h"
 
 #include "publish_handler.h"
 
@@ -11,30 +11,20 @@
 #include <unordered_set>
 
 namespace laps {
-    PublishNamespaceHandler::PublishNamespaceHandler(const quicr::TrackNamespace& prefix,
-                                                     std::weak_ptr<quicr::Clock> tick_service)
-      : quicr::PublishNamespaceHandler(prefix)
-      , tick_service_(tick_service)
+    SubscribeTracksFanout::SubscribeTracksFanout(const quicr::TrackNamespace& prefix,
+                                                 std::weak_ptr<quicr::Clock> tick_service,
+                                                 std::uint64_t connection_id,
+                                                 std::weak_ptr<quicr::Session> session)
+      : prefix_(prefix)
+      , connection_id_(connection_id)
+      , session_(std::move(session))
+      , tick_service_(std::move(tick_service))
     {
-    }
-
-    PublishNamespaceHandler::~PublishNamespaceHandler()
-    {
-        const auto session = GetSession().lock();
-        if (!session) {
-            return;
-        }
-
-        for (const auto& [_, handler] : handlers_) {
-            if (handler) {
-                session->UnpublishTrack(handler);
-            }
-        }
     }
 }
 
 void
-laps::PublishNamespaceHandler::UnpublishTrack(std::uint64_t track_alias)
+laps::SubscribeTracksFanout::UnpublishTrack(std::uint64_t track_alias)
 {
     published_tracks_.erase(track_alias);
 
@@ -58,24 +48,39 @@ laps::PublishNamespaceHandler::UnpublishTrack(std::uint64_t track_alias)
     // Drop the MOQT publish. Leaving the handler in place makes the next PUBLISH a
     // duplicate alias, and object forwarding keeps using the finished one.
     const auto track_hash = quicr::TrackHash(handler->GetFullTrackName()).track_fullname_hash;
-    if (const auto session = GetSession().lock()) {
+    if (const auto session = session_.lock()) {
         session->UnpublishTrack(handler);
     }
     handlers_.erase(track_hash);
 }
 
 void
-laps::PublishNamespaceHandler::PublishTrack(std::shared_ptr<quicr::PublishTrackHandler> handler)
+laps::SubscribeTracksFanout::UnpublishTracks()
+{
+    published_tracks_.clear();
+    if (const auto session = session_.lock()) {
+        for (const auto& [_, handler] : handlers_) {
+            session->UnpublishTrack(handler);
+        }
+    }
+    handlers_.clear();
+}
+
+void
+laps::SubscribeTracksFanout::PublishTrack(std::shared_ptr<quicr::PublishTrackHandler> handler)
 {
     if (!handler->GetFullTrackName().name_space.HasSamePrefix(GetPrefix())) {
         throw std::invalid_argument("New Publish track MUST have the same prefix as owning Namespace Handler");
     }
 
-    handlers_.emplace(quicr::TrackHash(handler->GetFullTrackName()).track_fullname_hash, handler);
-
-    const auto session = GetSession().lock();
+    const auto session = session_.lock();
     if (!session) {
-        throw std::runtime_error("Cannot create publish track when transport is null");
+        return;
+    }
+
+    const auto track_hash = quicr::TrackHash(handler->GetFullTrackName()).track_fullname_hash;
+    if (!handlers_.emplace(track_hash, handler).second) {
+        return;
     }
 
     session->PublishTrack(handler);
@@ -88,10 +93,10 @@ laps::PublishNamespaceHandler::PublishTrack(std::shared_ptr<quicr::PublishTrackH
 }
 
 quicr::PublishTrackHandler::PublishObjectStatus
-laps::PublishNamespaceHandler::PublishObject(std::uint64_t track_full_name_hash,
-                                             const quicr::ObjectHeaders& object_headers,
-                                             quicr::BytesSpan data,
-                                             std::optional<quicr::messages::StreamHeaderProperties> stream_mode)
+laps::SubscribeTracksFanout::PublishObject(std::uint64_t track_full_name_hash,
+                                           const quicr::ObjectHeaders& object_headers,
+                                           quicr::BytesSpan data,
+                                           std::optional<quicr::messages::StreamHeaderProperties> stream_mode)
 {
     // TODO: Implement subscribe namespace level per track filters
     //      Process incoming watched extensions to form Top-N
@@ -117,11 +122,11 @@ laps::PublishNamespaceHandler::PublishObject(std::uint64_t track_full_name_hash,
 }
 
 quicr::PublishTrackHandler::PublishObjectStatus
-laps::PublishNamespaceHandler::ForwardPublishedData(std::uint64_t track_full_name_hash,
-                                                    bool is_new_stream,
-                                                    uint64_t group_id,
-                                                    uint64_t subgroup_id,
-                                                    std::shared_ptr<const std::vector<uint8_t>> data)
+laps::SubscribeTracksFanout::ForwardPublishedData(std::uint64_t track_full_name_hash,
+                                                  bool is_new_stream,
+                                                  uint64_t group_id,
+                                                  uint64_t subgroup_id,
+                                                  std::shared_ptr<const std::vector<uint8_t>> data)
 {
     // TODO: Implement subscribe namespace level per track filters
     //      Process incoming watched extensions to form Top-N
@@ -143,7 +148,7 @@ laps::PublishNamespaceHandler::ForwardPublishedData(std::uint64_t track_full_nam
 }
 
 void
-laps::PublishNamespaceHandler::UpdateTrackRanking(
+laps::SubscribeTracksFanout::UpdateTrackRanking(
   std::span<const std::tuple<std::uint64_t, uint64_t, uint64_t, uint64_t>> ordered_tracks)
 {
     if (!property_type_.has_value()) {
@@ -250,7 +255,7 @@ laps::PublishNamespaceHandler::UpdateTrackRanking(
 }
 
 void
-laps::PublishNamespaceHandler::EndSubgroup(uint64_t group_id, uint64_t subgroup_id, bool completed)
+laps::SubscribeTracksFanout::EndSubgroup(uint64_t group_id, uint64_t subgroup_id, bool completed)
 {
     for (auto& [ta, track] : published_tracks_) {
         if (auto handler = track.handler.lock()) {

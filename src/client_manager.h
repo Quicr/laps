@@ -118,9 +118,6 @@ namespace laps {
         void UpdateTrackSubscription(std::uint64_t connection_handle,
                                      std::shared_ptr<quicr::SubscribeTrackHandler> handler);
 
-        void PublishNamespace(std::uint64_t connection_handle,
-                              std::shared_ptr<quicr::PublishNamespaceHandler> handler);
-
         void FetchTrack(std::uint64_t connection_handle, std::shared_ptr<quicr::FetchTrackHandler> handler);
 
         void CancelFetchTrack(std::uint64_t connection_handle, std::shared_ptr<quicr::FetchTrackHandler> handler);
@@ -173,7 +170,7 @@ namespace laps {
          * @details Used for the admin control prefix. The handler does not forward publishes.
          */
         void InstallLocalAdminSubscribe(const quicr::TrackNamespace& prefix,
-                                        const std::shared_ptr<PublishNamespaceHandler>& handler);
+                                        const std::shared_ptr<SubscribeTracksFanout>& handler);
 
         void RemoveLocalAdminSubscribe(const quicr::TrackNamespace& prefix);
 
@@ -414,22 +411,6 @@ namespace laps {
         void NewConnectionAccepted(const std::shared_ptr<quicr::Session>& session);
 
         /**
-         * @brief Send a publish namespace to every connection that subscribed to a matching prefix
-         *
-         * @details Accepting the announcement only mirrors the namespace back on the announcing connection, so
-         *      the relay fans it out to the other prefix subscribers itself.
-         *
-         * @param track_namespace       Namespace that was announced
-         * @param exclude_connection    Announcing connection, which libquicr handles when it accepts
-         */
-        void FanoutPublishNamespace(const quicr::TrackNamespace& track_namespace, std::uint64_t exclude_connection);
-
-        /**
-         * @brief Withdraw a fanned out publish namespace from every connection it was sent to
-         */
-        void FanoutPublishNamespaceDone(const quicr::TrackNamespace& track_namespace);
-
-        /**
          * @brief Send NAMESPACE or NAMESPACE_DONE to subscribe-namespace subscribers whose prefix matches
          *
          * @param track_namespace      Fully qualified namespace that became active or ended
@@ -520,10 +501,6 @@ namespace laps {
          */
         mutable std::mutex sessions_mutex_;
         std::map<std::uint64_t, std::weak_ptr<quicr::Session>> sessions_;
-
-        /// Fanned out publish namespaces, key is announced namespace and the subscriber connection handle
-        std::map<std::pair<quicr::TrackNamespace, std::uint64_t>, std::shared_ptr<quicr::PublishNamespaceHandler>>
-          fanout_namespaces_;
 
         /// Namespaces already reported with NAMESPACE, keyed by namespace and subscriber connection
         std::set<std::pair<quicr::TrackNamespace, std::uint64_t>> notified_namespaces_;

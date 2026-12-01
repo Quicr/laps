@@ -236,7 +236,6 @@ Before the counts are taken, a connection whose session is gone is removed from 
   "publish_subscribes_by_request": 1,
   "subscribe_alias_by_request": 1,
   "total_connections": 2,
-  "fanout_namespaces": 0,
   "notified_namespaces": 0,
   "cache_tracks": 1,
   "track_rankings": 0,
@@ -280,10 +279,9 @@ Before the counts are taken, a connection whose session is gone is removed from 
 | `publish_subscribes_by_request` | Publisher-initiated subscribes indexed by request id and connection. |
 | `subscribe_alias_by_request` | Request id to track-alias mappings for subscribes received from clients. |
 | `total_connections` | Connections with publish or subscribe counters. Connection handle 0 is included when a local publish, such as metrics or an admin reply, has incremented that counter. |
-| `fanout_namespaces` | Publish-namespace handlers created to fan a namespace out to a subscriber. |
 | `notified_namespaces` | Namespaces already reported with `NAMESPACE` to a subscriber. |
 | `cache_tracks` | Tracks present in the object cache. Same value as `cache.tracks`. |
-| `track_rankings` | Subscribe namespaces that have a `TrackRanking` instance. See [track-ranking.md](track-ranking.md). |
+| `track_rankings` | `SUBSCRIBE_TRACKS` prefixes that have a `TrackRanking` instance. See [track-ranking.md](track-ranking.md). |
 | `peering_interests` | Tracks for which peering has been told about a local subscriber. |
 
 ### Cache

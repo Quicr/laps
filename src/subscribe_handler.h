@@ -1,7 +1,7 @@
 #pragma once
 
 #include "client_manager.h"
-#include "publish_namespace_handler.h"
+#include "subscribe_tracks_fanout.h"
 
 #include <quicr/containers/stream_buffer.h>
 #include <quicr/handlers/forwarding_subscribe_track_handler.h>
@@ -118,19 +118,8 @@ namespace laps {
          */
         void RequestPublisherNewGroup();
 
-        /**
-         * @brief Add subscribe namespace publish namespace handler
-         *
-         * @param handler               Publish namespace handler to use to send matching tracks
-         */
-        void AddSubscribeNamespace(std::shared_ptr<PublishNamespaceHandler> handler);
-
-        /**
-         * @brief Remove subscribe namespace publish namespace handler
-         *
-         * @param handler               Publish namespace handler used to send matching tracks
-         */
-        void RemoveSubscribeNamespace(std::shared_ptr<PublishNamespaceHandler> handler);
+        void AddSubscribeTracksFanout(std::shared_ptr<SubscribeTracksFanout> handler);
+        void RemoveSubscribeTracksFanout(std::shared_ptr<SubscribeTracksFanout> handler);
 
         void RemoveFromTrackRanking();
 
@@ -223,15 +212,15 @@ namespace laps {
         std::map<std::uint64_t, std::shared_ptr<PublishTrackHandler>> subscribers_;
 
         /**
-         * @brief Map of publish namespace handlers by subscribe namespace full track name hash and connection handle
+         * @brief Track fan-outs by subscribed prefix hash and downstream connection handle.
          */
-        std::map<std::uint64_t, std::map<std::uint64_t, std::shared_ptr<PublishNamespaceHandler>>> sub_namespaces_;
+        std::map<std::uint64_t, std::map<std::uint64_t, std::shared_ptr<SubscribeTracksFanout>>> sub_namespaces_;
 
         /**
          * @brief property values
          * @details
          */
-        std::map<uint64_t, PublishNamespaceHandler::TrackPropertyValue> tracked_properties_value_;
+        std::map<uint64_t, SubscribeTracksFanout::TrackPropertyValue> tracked_properties_value_;
 
         std::weak_ptr<TrackRanking> track_ranking_;
     };

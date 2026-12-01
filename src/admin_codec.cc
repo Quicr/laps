@@ -1106,7 +1106,6 @@ namespace laps {
         AppendUint(out, first, "publish_subscribes_by_request", sizes.publish_subscribes_by_request);
         AppendUint(out, first, "subscribe_alias_by_request", sizes.subscribe_alias_by_request);
         AppendUint(out, first, "total_connections", sizes.total_connections);
-        AppendUint(out, first, "fanout_namespaces", sizes.fanout_namespaces);
         AppendUint(out, first, "notified_namespaces", sizes.notified_namespaces);
         AppendUint(out, first, "cache_tracks", sizes.cache_tracks);
         AppendUint(out, first, "track_rankings", sizes.track_rankings);

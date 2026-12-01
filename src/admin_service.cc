@@ -5,7 +5,7 @@
 
 #include "client_manager.h"
 #include "config.h"
-#include "publish_namespace_handler.h"
+#include "subscribe_tracks_fanout.h"
 
 #include <quicr/attributes.h>
 #include <quicr/messages/object.h>
@@ -19,10 +19,10 @@ namespace laps {
         constexpr std::size_t kMaxAdminPayloadBytes = 65'536;
 
         /// Subscribe-tracks interest owned by the relay. Matching publishes are consumed here.
-        class LocalAdminNamespaceHandler : public PublishNamespaceHandler
+        class LocalAdminSubscribeTracks : public SubscribeTracksFanout
         {
           public:
-            using PublishNamespaceHandler::PublishNamespaceHandler;
+            using SubscribeTracksFanout::SubscribeTracksFanout;
 
             bool ForwardsPublishedTracks() const override { return false; }
 
@@ -51,8 +51,8 @@ namespace laps {
         }
 
         local_prefix_ = quicr::TrackNamespace(subscribe_prefix_);
-        auto handler = std::shared_ptr<LocalAdminNamespaceHandler>(
-          new LocalAdminNamespaceHandler(local_prefix_, server_.GetTickService()));
+        auto handler = std::shared_ptr<LocalAdminSubscribeTracks>(
+          new LocalAdminSubscribeTracks(local_prefix_, server_.GetTickService(), 0, {}));
         server_.InstallLocalAdminSubscribe(local_prefix_, handler);
         started_ = true;
 

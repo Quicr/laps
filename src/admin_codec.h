@@ -132,7 +132,6 @@ namespace laps {
         std::uint64_t publish_subscribes_by_request{ 0 };
         std::uint64_t subscribe_alias_by_request{ 0 };
         std::uint64_t total_connections{ 0 };
-        std::uint64_t fanout_namespaces{ 0 };
         std::uint64_t notified_namespaces{ 0 };
         std::uint64_t cache_tracks{ 0 };
         std::uint64_t track_rankings{ 0 };
