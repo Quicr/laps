@@ -248,14 +248,18 @@ namespace laps {
                                 const quicr::ObjectHeaders& object_headers,
                                 quicr::BytesSpan data);
 
-        void PeerDataReceived(std::uint64_t track_full_name_hash,
+        void PeerDataReceived(std::uint64_t session_id,
+                              std::uint64_t track_full_name_hash,
                               bool is_new_stream,
                               std::optional<uint64_t> stream_id,
                               std::shared_ptr<const std::vector<uint8_t>> data);
 
         void PeerUnsubscribeTrack(std::uint64_t track_full_name_hash);
 
-        void PeerStreamClosed(std::uint64_t track_full_name_hash, uint64_t stream_id, bool reset);
+        void PeerStreamClosed(std::uint64_t session_id,
+                              std::uint64_t track_full_name_hash,
+                              uint64_t stream_id,
+                              bool reset);
 
         bool DampenOrUpdateTrackSubscription(std::shared_ptr<SubscribeTrackHandler> sub_to_pub_track_handler,
                                              bool new_group_request);
@@ -299,12 +303,16 @@ namespace laps {
         void OnPeerTrack(const moq::fabric::TrackName& name, moq::fabric::Encoding encoding, bool withdrawn)
           override;
 
-        void OnPeerData(std::uint64_t track_hash,
+        void OnPeerData(std::uint64_t session_id,
+                        std::uint64_t track_hash,
                         bool is_new_stream,
                         std::optional<std::uint64_t> stream_id,
                         std::shared_ptr<const std::vector<uint8_t>> data) override;
 
-        void OnPeerStreamClosed(std::uint64_t track_hash, std::uint64_t stream_id, bool reset) override;
+        void OnPeerStreamClosed(std::uint64_t session_id,
+                                std::uint64_t track_hash,
+                                std::uint64_t stream_id,
+                                bool reset) override;
 
       private:
         /// Record both hashes for one track. Caller holds state_.state_mutex.

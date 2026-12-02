@@ -2771,17 +2771,21 @@ namespace laps {
         }
     }
 
-    void ClientManager::OnPeerData(std::uint64_t track_hash,
+    void ClientManager::OnPeerData(std::uint64_t session_id,
+                                   std::uint64_t track_hash,
                                    bool is_new_stream,
                                    std::optional<uint64_t> stream_id,
                                    std::shared_ptr<const std::vector<uint8_t>> data)
     {
-        PeerDataReceived(track_hash, is_new_stream, stream_id, std::move(data));
+        PeerDataReceived(session_id, track_hash, is_new_stream, stream_id, std::move(data));
     }
 
-    void ClientManager::OnPeerStreamClosed(std::uint64_t track_hash, std::uint64_t stream_id, bool reset)
+    void ClientManager::OnPeerStreamClosed(std::uint64_t session_id,
+                                           std::uint64_t track_hash,
+                                           std::uint64_t stream_id,
+                                           bool reset)
     {
-        PeerStreamClosed(track_hash, stream_id, reset);
+        PeerStreamClosed(session_id, track_hash, stream_id, reset);
     }
 
     void ClientManager::ProcessSubscribe(std::uint64_t connection_handle,
@@ -3028,7 +3032,8 @@ namespace laps {
         return true;
     }
 
-    void ClientManager::PeerDataReceived(std::uint64_t track_full_name_hash,
+    void ClientManager::PeerDataReceived(std::uint64_t session_id,
+                                         std::uint64_t track_full_name_hash,
                                          bool is_new_stream,
                                          std::optional<uint64_t> stream_id,
                                          std::shared_ptr<const std::vector<uint8_t>> data)
@@ -3045,13 +3050,16 @@ namespace laps {
         }
 
         if (stream_id.has_value()) {
-            handler->PeerStreamDataReceived(*stream_id, std::move(data), is_new_stream);
+            handler->PeerStreamDataReceived(session_id, *stream_id, std::move(data), is_new_stream);
         } else {
             handler->DgramDataRecv(std::move(data));
         }
     }
 
-    void ClientManager::PeerStreamClosed(std::uint64_t track_full_name_hash, uint64_t stream_id, bool reset)
+    void ClientManager::PeerStreamClosed(std::uint64_t session_id,
+                                         std::uint64_t track_full_name_hash,
+                                         uint64_t stream_id,
+                                         bool reset)
     {
         std::shared_ptr<SubscribeTrackHandler> handler;
         {
@@ -3064,7 +3072,7 @@ namespace laps {
             handler = it->second;
         }
 
-        handler->PeerStreamClosedReceived(stream_id, reset);
+        handler->PeerStreamClosedReceived(session_id, stream_id, reset);
     }
 
     void ClientManager::RememberFabricTrack(const quicr::FullTrackName& track)
