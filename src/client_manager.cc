@@ -1787,37 +1787,6 @@ namespace laps {
 
         ranks_it->second->AddNamespaceHandler(handler);
 
-        // The session only sends REQUEST_OK. Fan out namespaces already announced under this prefix; a later
-        // announcement reaches this subscriber through FanoutPublishNamespace.
-        if (session != nullptr) {
-            for (const auto& [key, _] : state_.pub_namespace_active) {
-                const auto& track_namespace = key.first;
-                if (!config_.allow_self && key.second == connection_handle) {
-                    continue;
-                }
-
-                const auto prefix_match = prefix_namespace.IsPrefixOf(track_namespace);
-                if (prefix_match != std::partial_ordering::less &&
-                    prefix_match != std::partial_ordering::equivalent) {
-                    continue;
-                }
-
-                auto [fan_it, inserted] = fanout_namespaces_.try_emplace({ track_namespace, connection_handle });
-                if (!inserted) {
-                    continue;
-                }
-
-                fan_it->second = quicr::PublishNamespaceHandler::Create(track_namespace);
-                session->PublishNamespace(fan_it->second);
-
-                SPDLOG_LOGGER_DEBUG(LOGGER,
-                                    "Publish namespace fanned out to subscribe tracks connection handle: {} for "
-                                    "namespace hash: {}",
-                                    connection_handle,
-                                    quicr::TrackHash({ track_namespace, {} }).track_namespace_hash);
-            }
-        }
-
         // TODO: Need to change this to use what peering is using to prefix match instead of O(n) over all publish
         //  subscribes
         for (const auto& [ta_conn, handler] : state_.pub_subscribes) {
