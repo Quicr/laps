@@ -85,7 +85,7 @@ else()
     CPMAddPackage(
         NAME moq-fabric
         GITHUB_REPOSITORY quicr/moq-fabric
-        GIT_TAG v0.1.2
+        GIT_TAG v0.1.3
     )
 endif()
 
