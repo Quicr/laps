@@ -1,6 +1,6 @@
 #pragma once
 
-#include "publish_namespace_handler.h"
+#include "subscribe_tracks_fanout.h"
 
 #include <mutex>
 #include <quicr/session.h>
@@ -66,12 +66,12 @@ namespace laps {
         std::map<std::pair<uint64_t, std::uint64_t>, std::shared_ptr<SubscribeTrackHandler>> pub_subscribes_by_req_id;
 
         /**
-         * @brief Subscribe tracks by connection to publish namespace handlers
+         * @brief Subscribe tracks by connection to fanout handlers
          * @details Subscribe tracks by connection are added to this map. Each will have an associated
-         *      publish namespace handler. The publish namespace handler is used to establish publish tracks
+         *      fanout handler. The handler is used to establish publish tracks
          *      to the subscriber of the namespace
          */
-        std::map<quicr::TrackNamespace, std::map<std::uint64_t, std::shared_ptr<PublishNamespaceHandler>>>
+        std::map<quicr::TrackNamespace, std::map<std::uint64_t, std::shared_ptr<SubscribeTracksFanout>>>
           subscribe_tracks;
 
         /**

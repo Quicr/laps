@@ -23,7 +23,7 @@ add_executable(lapsRelay
         subscribe_handler.cc
         publish_handler.cc
         fetch_handler.cc
-        publish_namespace_handler.cc
+        subscribe_tracks_fanout.cc
 )
 
 target_link_libraries(lapsRelay PRIVATE quicr moq::fabric spdlog::spdlog laps_admin_codec)

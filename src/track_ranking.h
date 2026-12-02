@@ -1,6 +1,6 @@
 #pragma once
 
-#include "publish_namespace_handler.h"
+#include "subscribe_tracks_fanout.h"
 
 #include <map>
 #include <set>
@@ -180,7 +180,7 @@ namespace laps {
         constexpr void SetInactiveAge(const uint64_t age_ms) { inactive_age_ms_ = age_ms; }
         constexpr uint64_t GetInactiveAge() { return inactive_age_ms_; }
 
-        void AddNamespaceHandler(std::weak_ptr<PublishNamespaceHandler> handler)
+        void AddNamespaceHandler(std::weak_ptr<SubscribeTracksFanout> handler)
         {
             if (auto h = handler.lock()) {
                 auto th = quicr::TrackHash({ .name_space = h->GetPrefix(), .name = {} });
@@ -188,7 +188,7 @@ namespace laps {
             }
         }
 
-        void RemoveNamespaceHandler(std::weak_ptr<PublishNamespaceHandler> handler)
+        void RemoveNamespaceHandler(std::weak_ptr<SubscribeTracksFanout> handler)
         {
             if (auto h = handler.lock()) {
                 auto th = quicr::TrackHash({ .name_space = h->GetPrefix(), .name = {} });
@@ -243,9 +243,9 @@ namespace laps {
         std::unordered_map<TrackAlias, uint64_t> track_connections_; // Map track alias to connection ID
 
         /**
-         * @brief Publish namespace handlers that are related to this track ranking
+         * @brief SUBSCRIBE_TRACKS fan-outs that use this track ranking
          * @details Indexed by namespace hash, then by connection ID
          */
-        std::map<std::uint64_t, std::map<uint64_t, std::weak_ptr<PublishNamespaceHandler>>> ns_handlers_;
+        std::map<std::uint64_t, std::map<uint64_t, std::weak_ptr<SubscribeTracksFanout>>> ns_handlers_;
     };
 }
