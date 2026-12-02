@@ -496,12 +496,14 @@ namespace laps {
         }
     }
 
-    void SubscribeTrackHandler::PeerStreamDataReceived(uint64_t stream_id,
+    void SubscribeTrackHandler::PeerStreamDataReceived(std::uint64_t session_id,
+                                                       uint64_t stream_id,
                                                        std::shared_ptr<const std::vector<uint8_t>> data,
                                                        bool is_new_stream)
     {
         is_datagram_ = false;
-        auto [stream_it, inserted] = peer_streams_.try_emplace(stream_id);
+        const PeerStreamKey key{ session_id, stream_id };
+        auto [stream_it, inserted] = peer_streams_.try_emplace(key);
 
         if (!inserted && stream_it->second.dropped) {
             return;
@@ -510,27 +512,29 @@ namespace laps {
         try {
             if (is_new_stream) {
                 if (!inserted) {
-                    SPDLOG_ERROR("Peer stream data got a new stream for existing Stream ID {}", stream_id);
+                    SPDLOG_ERROR(
+                      "Peer stream data got a new stream for existing session {} stream {}", session_id, stream_id);
                     return;
                 }
 
                 stream_it->second.buffer.Push(*data);
                 stream_it->second.buffer.InitAny<quicr::messages::StreamHeaderSubGroup>();
-                pending_source_buffers_.emplace(stream_id, std::vector{ std::move(data) });
-                ProcessStartOfStreamData(stream_id, stream_it->second, true);
+                pending_source_buffers_.emplace(key, std::vector{ std::move(data) });
+                ProcessStartOfStreamData(session_id, stream_id, stream_it->second, true);
                 return;
             }
 
             if (inserted) {
                 peer_streams_.erase(stream_it);
-                SPDLOG_ERROR("Peer stream data had no stream for expected Stream ID {}", stream_id);
+                SPDLOG_ERROR(
+                  "Peer stream data had no stream for expected session {} stream {}", session_id, stream_id);
                 return;
             }
 
             auto& stream = stream_it->second;
             stream.buffer.Push(*data);
 
-            const auto pending_it = pending_source_buffers_.find(stream_id);
+            const auto pending_it = pending_source_buffers_.find(key);
             if (pending_it != pending_source_buffers_.end()) {
                 // Header is still incomplete. Keep the original bytes so the start can be forwarded once it parses.
                 pending_it->second.push_back(std::move(data));
@@ -543,22 +547,26 @@ namespace laps {
                 ForwardReceivedData(false, stream.current_group_id, stream.current_subgroup_id, data, false);
             }
 
-            ProcessStartOfStreamData(stream_id, stream, true);
+            ProcessStartOfStreamData(session_id, stream_id, stream, true);
         } catch (const quicr::messages::ProtocolViolationException& ex) {
-            DropPeerStream(stream_id, stream_it->second, ex.what());
+            DropPeerStream(session_id, stream_id, stream_it->second, ex.what());
         }
     }
 
-    void SubscribeTrackHandler::DropPeerStream(std::uint64_t stream_id, PeerStream& stream, const char* reason)
+    void SubscribeTrackHandler::DropPeerStream(std::uint64_t session_id,
+                                               std::uint64_t stream_id,
+                                               PeerStream& stream,
+                                               const char* reason)
     {
         const auto& track = GetFullTrackName();
-        SPDLOG_ERROR("Dropping peer stream {} for track {} ({}): {}",
+        SPDLOG_ERROR("Dropping peer session {} stream {} for track {} ({}): {}",
+                     session_id,
                      stream_id,
                      track.NamespaceStr(),
                      track.NameStr(),
                      reason);
 
-        pending_source_buffers_.erase(stream_id);
+        pending_source_buffers_.erase(PeerStreamKey{ session_id, stream_id });
         stream.buffer.Clear();
         stream.pending_peer_bytes.clear();
 
@@ -588,11 +596,12 @@ namespace laps {
         stream.dropped = true;
     }
 
-    void SubscribeTrackHandler::CapturePeerStart(uint64_t stream_id,
+    void SubscribeTrackHandler::CapturePeerStart(std::uint64_t session_id,
+                                                 uint64_t stream_id,
                                                  PeerStream& stream,
                                                  quicr::messages::StreamHeaderSubGroup& header)
     {
-        const auto pending_it = pending_source_buffers_.find(stream_id);
+        const auto pending_it = pending_source_buffers_.find(PeerStreamKey{ session_id, stream_id });
         if (pending_it == pending_source_buffers_.end()) {
             return;
         }
@@ -641,11 +650,14 @@ namespace laps {
         stream.pending_peer_bytes.clear();
     }
 
-    void SubscribeTrackHandler::ProcessStartOfStreamData(uint64_t stream_id, PeerStream& stream, bool is_from_peer)
+    void SubscribeTrackHandler::ProcessStartOfStreamData(std::uint64_t session_id,
+                                                         uint64_t stream_id,
+                                                         PeerStream& stream,
+                                                         bool is_from_peer)
     {
         auto& s_hdr = stream.buffer.GetAny<quicr::messages::StreamHeaderSubGroup>();
         if (!stream.header_parsed) {
-            const auto pending_it = pending_source_buffers_.find(stream_id);
+            const auto pending_it = pending_source_buffers_.find(PeerStreamKey{ session_id, stream_id });
             if (pending_it == pending_source_buffers_.end()) {
                 return;
             }
@@ -662,7 +674,7 @@ namespace laps {
 
             stream.header_parsed = true;
             stream.current_group_id = s_hdr.group_id;
-            CapturePeerStart(stream_id, stream, s_hdr);
+            CapturePeerStart(session_id, stream_id, stream, s_hdr);
 
             // kSetFromFirstObject leaves the id out of the header. Opening the peering stream before
             // the first object would record it under subgroup 0, and the later close would miss it.
@@ -895,11 +907,14 @@ namespace laps {
         }
     }
 
-    void SubscribeTrackHandler::PeerStreamClosedReceived(std::uint64_t stream_id, bool use_reset)
+    void SubscribeTrackHandler::PeerStreamClosedReceived(std::uint64_t session_id,
+                                                         std::uint64_t stream_id,
+                                                         bool use_reset)
     {
-        pending_source_buffers_.erase(stream_id);
+        const PeerStreamKey key{ session_id, stream_id };
+        pending_source_buffers_.erase(key);
 
-        auto stream_it = peer_streams_.find(stream_id);
+        auto stream_it = peer_streams_.find(key);
         if (stream_it == peer_streams_.end()) {
             return;
         }
