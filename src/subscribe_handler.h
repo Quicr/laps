@@ -98,9 +98,23 @@ namespace laps {
          * @brief Tell the publisher to stop forwarding
          *
          * @details Sends one REQUEST_UPDATE with forward off. A later call while the handler
-         *      is already paused does not send again.
+         *      is already paused does not send again. A relay-local publish has no session, so the
+         *      pause is recorded locally.
          */
         void PausePublisher();
+
+        /**
+         * @brief Turn publisher forwarding back on
+         *
+         * @details Sends REQUEST_UPDATE when this handler is bound to a session. A relay-local publish
+         *      only clears the paused status.
+         */
+        void ResumePublisher();
+
+        /**
+         * @brief Ask the publisher for a new group when this handler is bound to a session
+         */
+        void RequestPublisherNewGroup();
 
         /**
          * @brief Add subscribe namespace publish namespace handler

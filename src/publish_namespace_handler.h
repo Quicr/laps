@@ -1,7 +1,10 @@
 #pragma once
 
 #include "quicr/handlers/publish_namespace_handler.h"
+#include "quicr/handlers/publish_track_handler.h"
 #include "quicr/track_name.h"
+
+#include <map>
 
 namespace laps {
     class PublishTrackHandler;
@@ -23,6 +26,7 @@ namespace laps {
         };
 
         PublishNamespaceHandler(const quicr::TrackNamespace& prefix, std::weak_ptr<quicr::Clock> tick_service);
+        ~PublishNamespaceHandler() override;
 
         std::uint64_t PublishTracksCount() const { return published_tracks_.size(); }
 
@@ -32,16 +36,17 @@ namespace laps {
           std::uint64_t track_full_name_hash,
           const quicr::ObjectHeaders& object_headers,
           quicr::BytesSpan data,
-          std::optional<quicr::messages::StreamHeaderProperties> stream_mode = std::nullopt) override;
+          std::optional<quicr::messages::StreamHeaderProperties> stream_mode = std::nullopt);
 
         quicr::PublishTrackHandler::PublishObjectStatus ForwardPublishedData(
           std::uint64_t track_full_name_hash,
           bool is_new_stream,
           uint64_t group_id,
           uint64_t subgroup_id,
-          std::shared_ptr<const std::vector<uint8_t>> data) override;
+          std::shared_ptr<const std::vector<uint8_t>> data);
 
-        void PublishTrack(std::shared_ptr<quicr::PublishTrackHandler> handler) override;
+        /// Publish a track under this namespace. The session sends PUBLISH; this handler retains the track for fanout.
+        virtual void PublishTrack(std::shared_ptr<quicr::PublishTrackHandler> handler);
         void UnpublishTrack(std::uint64_t track_alias);
 
         static auto Create(const quicr::TrackNamespace& prefix, std::weak_ptr<quicr::Clock> tick_service)
@@ -94,5 +99,8 @@ namespace laps {
         };
 
         std::map<std::uint64_t, ActiveTrack> published_tracks_; // Key is track alias
+
+        /// Track publishers keyed by the full-track-name hash. libquicr no longer stores these on the namespace handler.
+        std::map<std::uint64_t, std::shared_ptr<quicr::PublishTrackHandler>> handlers_;
     };
 } // namespace laps

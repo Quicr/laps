@@ -236,11 +236,10 @@ namespace laps {
     }
 
     void ClientManager::PublishNamespace(std::uint64_t connection_handle,
-                                         std::shared_ptr<quicr::PublishNamespaceHandler> handler,
-                                         bool passive)
+                                         std::shared_ptr<quicr::PublishNamespaceHandler> handler)
     {
         if (auto session = GetSession(connection_handle)) {
-            session->PublishNamespace(std::move(handler), passive);
+            session->PublishNamespace(std::move(handler));
         }
     }
 
@@ -1631,10 +1630,14 @@ namespace laps {
             // is not a local one, and its new-group update would tell the publisher to forward.
             sub_track_handler->RemoveSubscriber(0);
 
-            if (bypass_resolve) {
+            if (bypass_resolve && session) {
                 sub_track_handler->Pause();
             } else {
-                forward = false;
+                // A real publish answers with forward off. A relay-local publish has no session, so
+                // Pause() cannot send REQUEST_UPDATE and only the local paused state is recorded.
+                if (!bypass_resolve) {
+                    forward = false;
+                }
                 sub_track_handler->MarkPaused();
             }
         }
@@ -2862,7 +2865,7 @@ namespace laps {
             // RequestNewGroup keeps a paused publisher paused and sends forward=0. The restored
             // peer subscribe has to turn forwarding back on before asking for the next group.
             if (sub_from_peer && it->second->GetStatus() == quicr::SubscribeTrackHandler::Status::kPaused) {
-                it->second->Resume();
+                it->second->ResumePublisher();
             }
 
             it->second->AddSubscriber(

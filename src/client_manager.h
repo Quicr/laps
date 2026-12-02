@@ -119,8 +119,7 @@ namespace laps {
                                      std::shared_ptr<quicr::SubscribeTrackHandler> handler);
 
         void PublishNamespace(std::uint64_t connection_handle,
-                              std::shared_ptr<quicr::PublishNamespaceHandler> handler,
-                              bool passive = false);
+                              std::shared_ptr<quicr::PublishNamespaceHandler> handler);
 
         void FetchTrack(std::uint64_t connection_handle, std::shared_ptr<quicr::FetchTrackHandler> handler);
 
