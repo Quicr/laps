@@ -55,7 +55,7 @@ namespace laps {
             tracked_properties_value_.emplace(prop, PublishNamespaceHandler::TrackPropertyValue{});
         }
 
-        Resume();
+        ResumePublisher();
     }
 
     void SubscribeTrackHandler::RemoveSubscribeNamespace(std::shared_ptr<PublishNamespaceHandler> handler)
@@ -90,8 +90,8 @@ namespace laps {
             // The peer subscriber is already attached, but the publisher was paused while the
             // session was down. Resume, then ask for a new group with forwarding on.
             if (conn_handle == 0 && GetStatus() == Status::kPaused) {
-                Resume();
-                RequestNewGroup();
+                ResumePublisher();
+                RequestPublisherNewGroup();
             }
             return;
         }
@@ -118,11 +118,9 @@ namespace laps {
 
         // A publish accepted with no subscribers is marked paused and answered with forward off.
         // Resume moves status back to ok so a later pause sends forward off again.
-        if (GetStatus() == Status::kPaused) {
-            Resume();
-        }
+        ResumePublisher();
 
-        RequestNewGroup(); // Use NGR to keep it clean for peering. NGR sets forward=1
+        RequestPublisherNewGroup(); // Use NGR to keep it clean for peering. NGR sets forward=1
     }
 
     void SubscribeTrackHandler::RemoveSubscriber(std::uint64_t conn_handle)
@@ -146,7 +144,35 @@ namespace laps {
         // Leave runs this from removing the peer subscriber and again from the publisher
         // handler. Pause() sends one forward=0 update, then ignores calls while paused.
         // Clearing kPaused first made each of those calls send another REQUEST_UPDATE.
+        // A relay-local publish, such as metrics, has no session to update.
+        if (!GetSession().lock()) {
+            MarkPaused();
+            return;
+        }
         Pause();
+    }
+
+    void SubscribeTrackHandler::ResumePublisher()
+    {
+        if (GetStatus() != Status::kPaused) {
+            return;
+        }
+
+        if (!GetSession().lock()) {
+            SetStatus(Status::kOk);
+            return;
+        }
+
+        Resume();
+    }
+
+    void SubscribeTrackHandler::RequestPublisherNewGroup()
+    {
+        if (!GetSession().lock()) {
+            return;
+        }
+
+        RequestNewGroup();
     }
 
     bool SubscribeTrackHandler::HasLocalSubscribers() const

@@ -4,6 +4,10 @@
 #include "publish_namespace_handler.h"
 
 #include "publish_handler.h"
+
+#include <quicr/session.h>
+
+#include <stdexcept>
 #include <unordered_set>
 
 namespace laps {
@@ -12,6 +16,20 @@ namespace laps {
       : quicr::PublishNamespaceHandler(prefix)
       , tick_service_(tick_service)
     {
+    }
+
+    PublishNamespaceHandler::~PublishNamespaceHandler()
+    {
+        const auto session = GetSession().lock();
+        if (!session) {
+            return;
+        }
+
+        for (const auto& [_, handler] : handlers_) {
+            if (handler) {
+                session->UnpublishTrack(handler);
+            }
+        }
     }
 }
 
@@ -39,18 +57,28 @@ laps::PublishNamespaceHandler::UnpublishTrack(std::uint64_t track_alias)
 
     // Drop the MOQT publish. Leaving the handler in place makes the next PUBLISH a
     // duplicate alias, and object forwarding keeps using the finished one.
-    if (!GetSession().lock()) {
-        handlers_.erase(quicr::TrackHash(handler->GetFullTrackName()).track_fullname_hash);
-        return;
+    const auto track_hash = quicr::TrackHash(handler->GetFullTrackName()).track_fullname_hash;
+    if (const auto session = GetSession().lock()) {
+        session->UnpublishTrack(handler);
     }
-
-    quicr::PublishNamespaceHandler::UnPublishTrack(handler);
+    handlers_.erase(track_hash);
 }
 
 void
 laps::PublishNamespaceHandler::PublishTrack(std::shared_ptr<quicr::PublishTrackHandler> handler)
 {
-    quicr::PublishNamespaceHandler::PublishTrack(handler);
+    if (!handler->GetFullTrackName().name_space.HasSamePrefix(GetPrefix())) {
+        throw std::invalid_argument("New Publish track MUST have the same prefix as owning Namespace Handler");
+    }
+
+    handlers_.emplace(quicr::TrackHash(handler->GetFullTrackName()).track_fullname_hash, handler);
+
+    const auto session = GetSession().lock();
+    if (!session) {
+        throw std::runtime_error("Cannot create publish track when transport is null");
+    }
+
+    session->PublishTrack(handler);
 
     uint64_t cur_ticks{ 0 };
     if (auto tick_svc = tick_service_.lock()) {

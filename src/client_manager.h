@@ -119,8 +119,7 @@ namespace laps {
                                      std::shared_ptr<quicr::SubscribeTrackHandler> handler);
 
         void PublishNamespace(std::uint64_t connection_handle,
-                              std::shared_ptr<quicr::PublishNamespaceHandler> handler,
-                              bool passive = false);
+                              std::shared_ptr<quicr::PublishNamespaceHandler> handler);
 
         void FetchTrack(std::uint64_t connection_handle, std::shared_ptr<quicr::FetchTrackHandler> handler);
 
@@ -228,6 +227,23 @@ namespace laps {
                               const quicr::SubscribeAttributes&,
                               std::optional<quicr::messages::Location>);
 
+        /**
+         * @brief Receive a track from a peer and publish it to one subscriber
+         *
+         * @details A namespace learned from peering has no QUIC publisher on this relay. The handler
+         *      is stored at connection handle 0, which is where peered object bytes are delivered.
+         */
+        void EnsurePeerReceiveHandler(const quicr::FullTrackName& track_full_name,
+                                      const quicr::TrackHash& th,
+                                      std::uint64_t connection_handle,
+                                      std::uint64_t request_id,
+                                      const quicr::SubscribeAttributes& attrs);
+
+        /**
+         * @brief Attach subscribers already waiting for a namespace learned from a peer
+         */
+        void AttachExistingSubscribersToPeer(const quicr::TrackNamespace& track_namespace);
+
         bool PublishLocalObject(std::uint64_t track_fullname_hash,
                                 const quicr::ObjectHeaders& object_headers,
                                 quicr::BytesSpan data);
@@ -315,7 +331,7 @@ namespace laps {
           const std::shared_ptr<quicr::Session>& session,
           const quicr::SetupAttributes& setup_attributes) override;
 
-        quicr::Reply<std::vector<quicr::TrackNamespace>, quicr::RequestErrorCode> SubscribeTracksReceived(
+        quicr::Reply<void, quicr::RequestErrorCode> SubscribeTracksReceived(
           const std::shared_ptr<quicr::Session>& session,
           const quicr::TrackNamespace& prefix_namespace,
           const quicr::SubscribeNamespaceAttributes& attributes) override;
@@ -371,8 +387,7 @@ namespace laps {
           const quicr::FullTrackName& track_full_name,
           const quicr::JoiningFetchAttributes& attributes) override;
 
-        quicr::Reply<void, quicr::FetchErrorCode> FetchCancelReceived(const std::shared_ptr<quicr::Session>& session,
-                                                                      std::uint64_t request_id) override;
+        void FetchCancelReceived(const std::shared_ptr<quicr::Session>& session, std::uint64_t request_id) override;
 
         // -- quicr::SessionManager::Callbacks ------------------------------------------------------
 

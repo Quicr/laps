@@ -236,11 +236,10 @@ namespace laps {
     }
 
     void ClientManager::PublishNamespace(std::uint64_t connection_handle,
-                                         std::shared_ptr<quicr::PublishNamespaceHandler> handler,
-                                         bool passive)
+                                         std::shared_ptr<quicr::PublishNamespaceHandler> handler)
     {
         if (auto session = GetSession(connection_handle)) {
-            session->PublishNamespace(std::move(handler), passive);
+            session->PublishNamespace(std::move(handler));
         }
     }
 
@@ -741,6 +740,10 @@ namespace laps {
             peer_manager_.Announce(ToPeeringTrack({ track_namespace, {} }),
                                    moq::fabric::Announcement::kNamespace,
                                    moq::fabric::Encoding::kMoqt18);
+        } else {
+            // The namespace arrived from a peer. Subscribers that connected before it have no publisher
+            // session to join, so attach them to the peered receive handler now.
+            AttachExistingSubscribersToPeer(track_namespace);
         }
 
         NotifySubscribeNamespaces(track_namespace, connection_handle, false);
@@ -1627,10 +1630,14 @@ namespace laps {
             // is not a local one, and its new-group update would tell the publisher to forward.
             sub_track_handler->RemoveSubscriber(0);
 
-            if (bypass_resolve) {
+            if (bypass_resolve && session) {
                 sub_track_handler->Pause();
             } else {
-                forward = false;
+                // A real publish answers with forward off. A relay-local publish has no session, so
+                // Pause() cannot send REQUEST_UPDATE and only the local paused state is recorded.
+                if (!bypass_resolve) {
+                    forward = false;
+                }
                 sub_track_handler->MarkPaused();
             }
         }
@@ -1739,7 +1746,7 @@ namespace laps {
         return matched_ns;
     }
 
-    quicr::Reply<std::vector<quicr::TrackNamespace>, quicr::RequestErrorCode> ClientManager::SubscribeTracksReceived(
+    quicr::Reply<void, quicr::RequestErrorCode> ClientManager::SubscribeTracksReceived(
       const std::shared_ptr<quicr::Session>& session,
       const quicr::TrackNamespace& prefix_namespace,
       const quicr::SubscribeNamespaceAttributes& attributes)
@@ -1782,18 +1789,6 @@ namespace laps {
         }
 
         ranks_it->second->AddNamespaceHandler(handler);
-
-        std::vector<quicr::TrackNamespace> matched_ns;
-
-        // TODO: Fix O(prefix namespaces) matching
-        for (const auto& [key, _] : state_.pub_namespace_active) {
-            // Add matching announced namespaces to vector without duplicates
-            const auto prefix_match = prefix_namespace.IsPrefixOf(key.first);
-            if ((prefix_match == std::partial_ordering::less || prefix_match == std::partial_ordering::equivalent) &&
-                (matched_ns.empty() || matched_ns.back() != key.first)) {
-                matched_ns.push_back(key.first);
-            }
-        }
 
         // TODO: Need to change this to use what peering is using to prefix match instead of O(n) over all publish
         //  subscribes
@@ -1838,7 +1833,7 @@ namespace laps {
             }
         }
 
-        return matched_ns;
+        return {};
     }
 
     void ClientManager::UnsubscribeNamespaceReceived(const std::shared_ptr<quicr::Session>& session,
@@ -2238,6 +2233,10 @@ namespace laps {
         quicr::SubscribeResponse response;
         response.largest_location = largest;
         response.is_publisher_initiated = attrs.is_publisher_initiated;
+        // Zero means the subscription does not expire.
+        response.expires = std::chrono::milliseconds(0);
+        response.track_properties.Add(quicr::messages::ExtensionType::kDefaultPublisherPriority, 1);
+        response.track_properties.Add(quicr::messages::ExtensionType::kDynamicGroups, true);
         return response;
     }
 
@@ -2524,17 +2523,13 @@ namespace laps {
                              { largest_location->group, std::nullopt });
     }
 
-    quicr::Reply<void, quicr::FetchErrorCode> ClientManager::FetchCancelReceived(
-      const std::shared_ptr<quicr::Session>& session,
-      uint64_t request_id)
+    void ClientManager::FetchCancelReceived(const std::shared_ptr<quicr::Session>& session, uint64_t request_id)
     {
         const auto connection_handle = ConnectionHandle(session);
         SPDLOG_INFO("Canceling fetch for connection_handle: {} request_id: {}", connection_handle, request_id);
 
         if (stop_fetch_.count({ connection_handle, request_id }) == 0)
             stop_fetch_[{ connection_handle, request_id }] = true;
-
-        return {};
     }
 
     bool ClientManager::NotifyPeeringSubscribe(const quicr::FullTrackName& track_full_name,
@@ -2870,7 +2865,7 @@ namespace laps {
             // RequestNewGroup keeps a paused publisher paused and sends forward=0. The restored
             // peer subscribe has to turn forwarding back on before asking for the next group.
             if (sub_from_peer && it->second->GetStatus() == quicr::SubscribeTrackHandler::Status::kPaused) {
-                it->second->Resume();
+                it->second->ResumePublisher();
             }
 
             it->second->AddSubscriber(
@@ -2879,11 +2874,22 @@ namespace laps {
             DampenOrUpdateTrackSubscription(it->second, attrs.new_group_request_id.has_value() || sub_from_peer);
         }
 
-        // Subscribe to announcer if announcer is active
+        // Subscribe to announcer if announcer is active. A namespace learned from a peer has no
+        // local connection, so it cannot be subscribed over QUIC. Those bytes arrive through
+        // peering and need a receive handler of their own.
+        bool matched_peered_namespace = false;
+        bool have_local_publisher = false;
         for (auto& [key, track_aliases] : state_.pub_namespace_active) {
-            if (!key.first.HasSamePrefix(track_full_name.name_space) || !key.second) {
+            if (!key.first.HasSamePrefix(track_full_name.name_space)) {
                 continue;
             }
+
+            if (!key.second) {
+                matched_peered_namespace = true;
+                continue;
+            }
+
+            have_local_publisher = true;
 
             // if we have already forwarded subscription for the track alias
             // don't forward unless we have expired the refresh period
@@ -2914,6 +2920,78 @@ namespace laps {
                 if (pub_handler_it != state_.pub_subscribes.end()) {
                     DampenOrUpdateTrackSubscription(pub_handler_it->second, attrs.new_group_request_id.has_value());
                 }
+            }
+        }
+
+        if (matched_peered_namespace && !have_local_publisher &&
+            !state_.pub_subscribes.contains({ th.track_fullname_hash, 0 })) {
+            EnsurePeerReceiveHandler(track_full_name, th, connection_handle, request_id, attrs);
+        }
+    }
+
+    void ClientManager::EnsurePeerReceiveHandler(const quicr::FullTrackName& track_full_name,
+                                                 const quicr::TrackHash& th,
+                                                 std::uint64_t connection_handle,
+                                                 std::uint64_t request_id,
+                                                 const quicr::SubscribeAttributes& attrs)
+    {
+        auto peer_it = state_.pub_subscribes.find({ th.track_fullname_hash, 0 });
+        if (peer_it != state_.pub_subscribes.end()) {
+            if (peer_it->second) {
+                peer_it->second->AddSubscriber(
+                  connection_handle, request_id, attrs.priority, attrs.delivery_timeout, attrs.start_location);
+            }
+            return;
+        }
+
+        SPDLOG_LOGGER_INFO(LOGGER,
+                           "Receiving peered track alias: {} for connection handle: {} tfn: {} ({})",
+                           th.track_fullname_hash,
+                           connection_handle,
+                           track_full_name.NamespaceStr(),
+                           track_full_name.NameStr());
+
+        auto sub_track_h = std::make_shared<SubscribeTrackHandler>(track_full_name,
+                                                                   0,
+                                                                   attrs.group_order,
+                                                                   *this,
+                                                                   config_.tick_service_,
+                                                                   true);
+        sub_track_h->SetTrackAlias(th.track_fullname_hash);
+        sub_track_h->SetFromPeer();
+        if (attrs.delivery_timeout.count() != 0) {
+            sub_track_h->SetDeliveryTimeout(attrs.delivery_timeout);
+        }
+
+        sub_track_h->AddSubscriber(
+          connection_handle, request_id, attrs.priority, attrs.delivery_timeout, attrs.start_location);
+        state_.pub_subscribes[{ th.track_fullname_hash, 0 }] = sub_track_h;
+    }
+
+    void ClientManager::AttachExistingSubscribersToPeer(const quicr::TrackNamespace& track_namespace)
+    {
+        for (const auto& [ns, sub_tracks] : state_.subscribe_active_) {
+            if (!ns.first.HasSamePrefix(track_namespace) || sub_tracks.empty()) {
+                continue;
+            }
+
+            for (const auto& sub_info : sub_tracks) {
+                const auto sub_it = state_.subscribes.find({ sub_info.track_alias, sub_info.connection_handle });
+                if (sub_it == state_.subscribes.end()) {
+                    continue;
+                }
+
+                quicr::SubscribeAttributes attrs;
+                attrs.priority = sub_info.priority;
+                attrs.delivery_timeout = sub_info.delivery_timeout;
+                attrs.start_location = sub_info.start_location;
+                attrs.group_order = sub_it->second.group_order;
+
+                EnsurePeerReceiveHandler(sub_it->second.track_full_name,
+                                         quicr::TrackHash(sub_it->second.track_full_name),
+                                         sub_info.connection_handle,
+                                         sub_info.request_id,
+                                         attrs);
             }
         }
     }
