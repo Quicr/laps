@@ -17,9 +17,12 @@ namespace laps {
                             uint32_t default_ttl,
                             quicr::messages::Location start_location,
                             ClientManager& server,
+                            std::uint64_t connection_id,
                             std::optional<quicr::messages::StreamHeaderProperties> stream_mode = std::nullopt);
 
         ~PublishTrackHandler();
+
+        std::uint64_t GetConnectionId() const noexcept { return connection_id_; }
 
         void StatusChanged(Status status) override;
         void MetricsSampled(const quicr::PublishTrackMetrics& metrics) override;
@@ -39,7 +42,8 @@ namespace laps {
                                                            uint8_t publish_object_priority,
                                                            uint32_t default_ttl,
                                                            quicr::messages::Location start_location,
-                                                           ClientManager& server)
+                                                           ClientManager& server,
+                                                           std::uint64_t connection_id)
         {
             return std::make_shared<PublishTrackHandler>(full_track_name,
                                                          track_mode,
@@ -47,7 +51,8 @@ namespace laps {
                                                          publish_object_priority,
                                                          default_ttl,
                                                          start_location,
-                                                         server);
+                                                         server,
+                                                         connection_id);
         }
 
       protected:
@@ -55,6 +60,7 @@ namespace laps {
 
       private:
         ClientManager& server_;
+        const std::uint64_t connection_id_;
 
       public:
         /*
