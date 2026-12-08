@@ -24,10 +24,13 @@ namespace laps {
                               std::uint8_t priority,
                               std::optional<quicr::messages::GroupOrder> group_order,
                               ClientManager& server,
+                              std::uint64_t connection_id,
                               std::weak_ptr<quicr::Clock> tick_service,
                               bool is_publisher_initiated = false);
 
         ~SubscribeTrackHandler();
+
+        std::uint64_t GetConnectionId() const noexcept { return connection_id_; }
 
         void SubgroupStarted(std::uint64_t group_id,
                              std::uint64_t subgroup_id,
@@ -189,6 +192,7 @@ namespace laps {
                                      std::optional<quicr::Extensions> immutable_extensions);
 
         ClientManager& server_;
+        const std::uint64_t connection_id_;
         std::weak_ptr<quicr::Clock> tick_service_;
 
         bool is_datagram_{ false };

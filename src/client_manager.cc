@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <set>
+#include <stdexcept>
 #include <unordered_set>
 
 namespace laps {
@@ -249,15 +250,27 @@ namespace laps {
         }
     }
 
-    void ClientManager::BindPublisherTrack(std::uint64_t connection_handle,
-                                           std::uint64_t src_id,
+    bool ClientManager::BindPublisherTrack(std::uint64_t connection_handle,
                                            uint64_t request_id,
                                            const std::shared_ptr<quicr::PublishTrackHandler>& handler,
                                            bool ephemeral)
     {
-        if (auto session = GetSession(connection_handle)) {
-            session->BindPublisherTrack(src_id, request_id, handler, ephemeral);
+        const auto session = GetSession(connection_handle);
+        if (!session) {
+            return false;
         }
+
+        try {
+            session->BindPublisherTrack({ connection_handle, request_id }, handler, ephemeral);
+        } catch (const std::logic_error& e) {
+            SPDLOG_LOGGER_WARN(LOGGER,
+                               "Unable to bind publisher track to subscriber connection handle: {} request_id: {}: {}",
+                               connection_handle,
+                               request_id,
+                               e.what());
+            return false;
+        }
+        return true;
     }
 
     void ClientManager::UnbindPublisherTrack(std::uint64_t connection_handle,
@@ -271,10 +284,11 @@ namespace laps {
     }
 
     void ClientManager::BindFetchTrack(std::uint64_t connection_handle,
+                                       std::uint64_t request_id,
                                        std::shared_ptr<quicr::PublishFetchHandler> handler)
     {
         if (auto session = GetSession(connection_handle)) {
-            session->BindFetchTrack(std::move(handler));
+            session->BindFetchTrack({ connection_handle, request_id }, std::move(handler));
         }
     }
 
@@ -443,18 +457,18 @@ namespace laps {
     }
 
     void ClientManager::PublishNamespaceDoneReceived(const std::shared_ptr<quicr::Session>& session,
-                                                     std::uint64_t request_id)
+                                                     const quicr::RequestInfo& request)
     {
         std::lock_guard state_lock(state_.state_mutex);
         const auto connection_handle = ConnectionHandle(session);
 
-        auto it = state_.requests.find({ connection_handle, request_id });
+        auto it = state_.requests.find({ connection_handle, request.request_id });
         if (it == state_.requests.end()) {
             SPDLOG_LOGGER_DEBUG(
               LOGGER,
               "Received publish namespace done from connection handle: {0} request_id: {1} but request Id not in state",
               connection_handle,
-              request_id);
+              request.request_id);
 
             return;
         }
@@ -462,7 +476,7 @@ namespace laps {
         SPDLOG_LOGGER_DEBUG(LOGGER,
                             "Received publish namespace done from connection handle: {0} request_id: {1}",
                             connection_handle,
-                            request_id);
+                            request.request_id);
 
         auto& track_namespace = std::any_cast<quicr::TrackNamespace&>(it->second.related_data);
         auto th = quicr::TrackHash({ track_namespace, {} });
@@ -617,8 +631,8 @@ namespace laps {
                     const auto& sub_ftn = sub_info_it->second.track_full_name;
 
                     // TODO(tievens): Don't really like passing self to subscribe handler, see about fixing this
-                    auto sub_track_handler =
-                      std::make_shared<SubscribeTrackHandler>(sub_ftn, 0, std::nullopt, *this, config_.tick_service_);
+                    auto sub_track_handler = std::make_shared<SubscribeTrackHandler>(
+                      sub_ftn, 0, std::nullopt, *this, connection_handle, config_.tick_service_);
 
                     // Add subscribers to publisher subscribe handler
                     for (const auto& sub_info : sub_tracks) {
@@ -682,12 +696,12 @@ namespace laps {
 
     quicr::Reply<const quicr::PublishResponse, quicr::PublishErrorCode> ClientManager::PublishReceived(
       const std::shared_ptr<quicr::Session>& session,
-      uint64_t request_id,
+      const quicr::RequestInfo& request,
       const quicr::PublishAttributes& publish_attributes,
       [[maybe_unused]] std::weak_ptr<quicr::SubscribeNamespaceHandler> sub_ns_handler)
     {
         return PublishReceivedInternal(
-          session, request_id, publish_attributes, !ConnectionHandle(session) && !request_id);
+          session, request.request_id, publish_attributes, !ConnectionHandle(session) && !request.request_id);
     }
 
     void ClientManager::RegisterLocalPublish(const quicr::PublishAttributes& publish_attributes)
@@ -1403,7 +1417,8 @@ namespace laps {
                       publish_attributes.publisher_priority,
                       publish_attributes.delivery_timeout.value_or(config_.object_ttl_),
                       publish_attributes.largest_object.value_or(quicr::messages::Location{ 0, 0 }),
-                      *this);
+                      *this,
+                      pub_ns_h->GetConnectionId());
                     if (!handler->GetTrackAlias().has_value()) {
                         handler->SetTrackAlias(th.track_fullname_hash);
                     }
@@ -1418,6 +1433,7 @@ namespace laps {
                                                                          0,
                                                                          quicr::messages::GroupOrder::kAscending,
                                                                          *this,
+                                                                         connection_handle,
                                                                          config_.tick_service_,
                                                                          true);
         sub_track_handler->SetSubscriberPriority(publish_attributes.publisher_priority);
@@ -1436,18 +1452,9 @@ namespace laps {
             sub_track_handler->SupportNewGroupRequest(true);
         }
 
-        /*
-         * libquicr attaches the session only after this callback returns. The handler is visible to
-         * OnPeerSubscribe as soon as it is in pub_subscribes, and that callback sends on the session.
-         * Bind the session first. Announce below drops this lock, so the peer thread can proceed.
-         */
         if (session) {
-            sub_track_handler->SetRequestId(request_id);
-            sub_track_handler->SetReceivedTrackAlias(publish_attributes.track_alias);
-            sub_track_handler->SetDeliveryTimeout(
-              std::chrono::milliseconds(publish_attributes.delivery_timeout.value_or(config_.object_ttl_)));
-            sub_track_handler->SetPublisherDefaultGroupOrder(publish_attributes.default_publisher_group_order);
-            session->SubscribeTrack(sub_track_handler);
+            sub_track_handler->SetDeliveryTimeout(std::chrono::milliseconds(config_.object_ttl_));
+            session->BindSubscriberTrack({ connection_handle, request_id }, publish_attributes, sub_track_handler);
         }
 
         state_.pub_subscribes[{ th.track_fullname_hash, connection_handle }] = sub_track_handler;
@@ -1471,9 +1478,6 @@ namespace laps {
         bool has_subs{ has_peer_subs };
 
         if (has_peer_subs) {
-            // libquicr copies the publisher's timeout onto the handler only after this callback returns, and
-            // the largest object is optional on the publish. A peer that is already subscribed hits this
-            // before either value exists.
             sub_track_handler->AddSubscriber(
               0,
               0,
@@ -1574,8 +1578,7 @@ namespace laps {
                                          .forward = forward,
                                          .subgroup_delivery_timeout = std::nullopt,
                                          .object_delivery_timeout = std::nullopt,
-                                         .new_group_request_id = std::nullopt },
-                                       sub_track_handler };
+                                         .new_group_request_id = std::nullopt } };
     }
 
     quicr::Reply<std::vector<quicr::TrackNamespace>, quicr::RequestErrorCode> ClientManager::SubscribeNamespaceReceived(
@@ -1645,7 +1648,8 @@ namespace laps {
                   handler->GetSubscriberPriority(),
                   handler->GetDeliveryTimeout().value_or(std::chrono::milliseconds(kDefaultObjectTtl)).count(),
                   largest_location.value_or(quicr::messages::Location{ 0, 0 }),
-                  *this);
+                  *this,
+                  connection_handle);
 
                 if (!pub_handler->GetTrackAlias().has_value()) {
                     auto pub_th = quicr::TrackHash(track_full_name);
@@ -1733,7 +1737,8 @@ namespace laps {
                   handler->GetSubscriberPriority(),
                   handler->GetDeliveryTimeout().value_or(std::chrono::milliseconds(kDefaultObjectTtl)).count(),
                   largest_location.value_or(quicr::messages::Location{ 0, 0 }),
-                  *this);
+                  *this,
+                  connection_handle);
 
                 if (!pub_handler->GetTrackAlias().has_value()) {
                     auto pub_th = quicr::TrackHash(track_full_name);
@@ -1824,9 +1829,11 @@ namespace laps {
         return {};
     }
 
-    void ClientManager::PublishDoneReceived(const std::shared_ptr<quicr::Session>& session, uint64_t request_id)
+    void ClientManager::PublishDoneReceived(const std::shared_ptr<quicr::Session>& session,
+                                            const quicr::RequestInfo& request)
     {
         const auto connection_handle = ConnectionHandle(session);
+        const auto request_id = request.request_id;
         SPDLOG_LOGGER_INFO(
           LOGGER, "Publish Done connection handle: {0} request_id: {1}", connection_handle, request_id);
 
@@ -1904,7 +1911,7 @@ namespace laps {
                 lock.unlock();
                 for (auto& [c_handle, req_id] : unsub_list) {
                     if (auto sub_session = GetSession(c_handle)) {
-                        UnsubscribeReceived(sub_session, req_id);
+                        UnsubscribeReceived(sub_session, { c_handle, req_id });
                     }
                 }
 
@@ -1943,9 +1950,11 @@ namespace laps {
         }
     }
 
-    void ClientManager::UnsubscribeReceived(const std::shared_ptr<quicr::Session>& session, uint64_t request_id)
+    void ClientManager::UnsubscribeReceived(const std::shared_ptr<quicr::Session>& session,
+                                            const quicr::RequestInfo& request)
     {
         const auto connection_handle = ConnectionHandle(session);
+        const auto request_id = request.request_id;
         SPDLOG_LOGGER_INFO(LOGGER, "Unsubscribe connection handle: {0} request_id: {1}", connection_handle, request_id);
 
         const auto ta_it = state_.subscribe_alias_req_id.find({ connection_handle, request_id });
@@ -2109,11 +2118,12 @@ namespace laps {
 
     quicr::Reply<quicr::SubscribeResponse, quicr::RequestErrorCode> ClientManager::SubscribeReceived(
       const std::shared_ptr<quicr::Session>& session,
-      uint64_t request_id,
+      const quicr::RequestInfo& request,
       const quicr::FullTrackName& track_full_name,
       const quicr::SubscribeAttributes& attrs)
     {
         const auto connection_handle = ConnectionHandle(session);
+        const auto request_id = request.request_id;
         auto th = quicr::TrackHash(track_full_name);
         std::lock_guard state_lock(state_.state_mutex);
 
@@ -2239,9 +2249,9 @@ namespace laps {
                             largest_location.has_value() ? largest_location.value().group : 0);
 
         // TODO: Adjust the TTL to allow more time for transmission
-        auto pub_fetch_h = quicr::PublishFetchHandler::Create(
-          track_full_name, priority, request_id, resolved_group_order, config_.object_ttl_);
-        BindFetchTrack(connection_handle, pub_fetch_h);
+        auto pub_fetch_h =
+          quicr::PublishFetchHandler::Create(track_full_name, priority, resolved_group_order, config_.object_ttl_);
+        BindFetchTrack(connection_handle, request_id, pub_fetch_h);
 
         stop_fetch_.try_emplace({ connection_handle, request_id }, false);
 
@@ -2398,13 +2408,13 @@ namespace laps {
 
     quicr::Reply<const quicr::FetchResponse, quicr::FetchErrorCode> ClientManager::StandaloneFetchReceived(
       const std::shared_ptr<quicr::Session>& session,
-      uint64_t request_id,
+      const quicr::RequestInfo& request,
       const quicr::FullTrackName& track_full_name,
       const quicr::StandaloneFetchAttributes& attributes)
     {
         const auto connection_handle = ConnectionHandle(session);
         return FetchReceived(connection_handle,
-                             request_id,
+                             request.request_id,
                              track_full_name,
                              attributes.priority,
                              attributes.group_order,
@@ -2414,7 +2424,7 @@ namespace laps {
 
     quicr::Reply<const quicr::FetchResponse, quicr::FetchErrorCode> ClientManager::JoiningFetchReceived(
       const std::shared_ptr<quicr::Session>& session,
-      uint64_t request_id,
+      const quicr::RequestInfo& request,
       const quicr::FullTrackName& track_full_name,
       const quicr::JoiningFetchAttributes& attributes)
     {
@@ -2436,7 +2446,7 @@ namespace laps {
         }
 
         return FetchReceived(connection_handle,
-                             request_id,
+                             request.request_id,
                              track_full_name,
                              attributes.priority,
                              attributes.group_order,
@@ -2444,9 +2454,11 @@ namespace laps {
                              { largest_location->group, std::nullopt });
     }
 
-    void ClientManager::FetchCancelReceived(const std::shared_ptr<quicr::Session>& session, uint64_t request_id)
+    void ClientManager::FetchCancelReceived(const std::shared_ptr<quicr::Session>& session,
+                                            const quicr::RequestInfo& request)
     {
         const auto connection_handle = ConnectionHandle(session);
+        const auto request_id = request.request_id;
         SPDLOG_INFO("Canceling fetch for connection_handle: {} request_id: {}", connection_handle, request_id);
 
         if (stop_fetch_.count({ connection_handle, request_id }) == 0)
@@ -2628,7 +2640,7 @@ namespace laps {
         if (!withdrawn) {
             PublishNamespaceReceived(nullptr, track_namespace, { .request_id = th.track_namespace_hash });
         } else {
-            PublishNamespaceDoneReceived(nullptr, th.track_namespace_hash);
+            PublishNamespaceDoneReceived(nullptr, { 0, th.track_namespace_hash });
         }
     }
 
@@ -2664,7 +2676,7 @@ namespace laps {
                                                 .max_cache_duration = std::nullopt,
                                                 .delivery_timeout = kDefaultObjectTtl,
                                                 .track_properties = {} };
-                PublishReceived(nullptr, 0, attrs, {});
+                PublishReceived(nullptr, { 0, 0 }, attrs, {});
             }
 
             // A peered admin publish is addressed to this relay. Subscribe the way a metrics reader does,
@@ -2831,6 +2843,7 @@ namespace laps {
                                                           0 /* use zero to indicate to use publisher priority */,
                                                           quicr::messages::GroupOrder::kAscending,
                                                           *this,
+                                                          key.second,
                                                           config_.tick_service_);
                 SubscribeTrack(key.second, sub_track_h);
 
@@ -2876,12 +2889,8 @@ namespace laps {
                            track_full_name.NamespaceStr(),
                            track_full_name.NameStr());
 
-        auto sub_track_h = std::make_shared<SubscribeTrackHandler>(track_full_name,
-                                                                   0,
-                                                                   attrs.group_order,
-                                                                   *this,
-                                                                   config_.tick_service_,
-                                                                   true);
+        auto sub_track_h = std::make_shared<SubscribeTrackHandler>(
+          track_full_name, 0, attrs.group_order, *this, 0, config_.tick_service_, true);
         sub_track_h->SetTrackAlias(th.track_fullname_hash);
         sub_track_h->SetFromPeer();
         if (attrs.delivery_timeout.count() != 0) {
