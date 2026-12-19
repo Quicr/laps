@@ -59,6 +59,10 @@ namespace laps {
             case SIGQUIT:
                 gvars::termination_reason = "Quit signal received";
                 break;
+
+            case SIGTERM:
+                gvars::termination_reason = "Terminate signal received";
+                break;
 #endif
 
             default:
@@ -75,7 +79,7 @@ namespace laps {
      *
      *  Description:
      *      This function will install the signal handlers for SIGINT, SIGQUIT,
-     *      etc. so that the process can be terminated in a controlled fashion.
+     *      SIGTERM, etc. so that the process can be terminated in a controlled fashion.
      *
      *  Parameters:
      *      None.
@@ -113,6 +117,11 @@ namespace laps {
         // Catch SIGQUIT (signal 3)
         if (sigaction(SIGQUIT, &sa, nullptr) == -1) {
             std::cerr << "Failed to install SIGQUIT handler" << std::endl;
+        }
+
+        // Catch SIGTERM (signal 15), sent first by docker stop and Kubernetes
+        if (sigaction(SIGTERM, &sa, nullptr) == -1) {
+            std::cerr << "Failed to install SIGTERM handler" << std::endl;
         }
 #endif
     }
