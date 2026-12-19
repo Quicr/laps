@@ -18,6 +18,7 @@ namespace laps {
                                              uint32_t default_ttl,
                                              quicr::messages::Location start_location,
                                              ClientManager& server,
+                                             std::uint64_t connection_id,
                                              std::optional<quicr::messages::StreamHeaderProperties> stream_mode)
       : quicr::PublishTrackHandler(full_track_name,
                                    track_mode,
@@ -27,6 +28,7 @@ namespace laps {
                                    stream_mode,
                                    start_location)
       , server_(server)
+      , connection_id_(connection_id)
       , start_location_(start_location)
     {
     }

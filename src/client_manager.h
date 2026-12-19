@@ -122,8 +122,7 @@ namespace laps {
 
         void CancelFetchTrack(std::uint64_t connection_handle, std::shared_ptr<quicr::FetchTrackHandler> handler);
 
-        void BindPublisherTrack(std::uint64_t connection_handle,
-                                std::uint64_t src_id,
+        bool BindPublisherTrack(std::uint64_t connection_handle,
                                 uint64_t request_id,
                                 const std::shared_ptr<quicr::PublishTrackHandler>& handler,
                                 bool ephemeral = false);
@@ -133,7 +132,9 @@ namespace laps {
                                   const std::shared_ptr<quicr::PublishTrackHandler>& handler,
                                   bool send_publish_done = false);
 
-        void BindFetchTrack(std::uint64_t connection_handle, std::shared_ptr<quicr::PublishFetchHandler> handler);
+        void BindFetchTrack(std::uint64_t connection_handle,
+                            std::uint64_t request_id,
+                            std::shared_ptr<quicr::PublishFetchHandler> handler);
 
         void UnbindFetchTrack(std::uint64_t connection_handle,
                               const std::shared_ptr<quicr::PublishFetchHandler>& handler);
@@ -355,23 +356,25 @@ namespace laps {
           const quicr::PublishNamespaceAttributes& attributes) override;
 
         void PublishNamespaceDoneReceived(const std::shared_ptr<quicr::Session>& session,
-                                          std::uint64_t request_id) override;
+                                          const quicr::RequestInfo& request) override;
 
         quicr::Reply<const quicr::PublishResponse, quicr::PublishErrorCode> PublishReceived(
           const std::shared_ptr<quicr::Session>& session,
-          std::uint64_t request_id,
+          const quicr::RequestInfo& request,
           const quicr::PublishAttributes& publish_attributes,
           std::weak_ptr<quicr::SubscribeNamespaceHandler> sub_ns_handler) override;
 
-        void PublishDoneReceived(const std::shared_ptr<quicr::Session>& session, std::uint64_t request_id) override;
+        void PublishDoneReceived(const std::shared_ptr<quicr::Session>& session,
+                                 const quicr::RequestInfo& request) override;
 
         quicr::Reply<quicr::SubscribeResponse, quicr::RequestErrorCode> SubscribeReceived(
           const std::shared_ptr<quicr::Session>& session,
-          std::uint64_t request_id,
+          const quicr::RequestInfo& request,
           const quicr::FullTrackName& track_full_name,
           const quicr::SubscribeAttributes& subscribe_attributes) override;
 
-        void UnsubscribeReceived(const std::shared_ptr<quicr::Session>& session, std::uint64_t request_id) override;
+        void UnsubscribeReceived(const std::shared_ptr<quicr::Session>& session,
+                                 const quicr::RequestInfo& request) override;
 
         quicr::Reply<void, quicr::ErrorCode> NewGroupRequested(const quicr::FullTrackName& track_full_name,
                                                                std::uint64_t group_id) override;
@@ -382,17 +385,18 @@ namespace laps {
 
         quicr::Reply<const quicr::FetchResponse, quicr::FetchErrorCode> StandaloneFetchReceived(
           const std::shared_ptr<quicr::Session>& session,
-          std::uint64_t request_id,
+          const quicr::RequestInfo& request,
           const quicr::FullTrackName& track_full_name,
           const quicr::StandaloneFetchAttributes& attributes) override;
 
         quicr::Reply<const quicr::FetchResponse, quicr::FetchErrorCode> JoiningFetchReceived(
           const std::shared_ptr<quicr::Session>& session,
-          std::uint64_t request_id,
+          const quicr::RequestInfo& request,
           const quicr::FullTrackName& track_full_name,
           const quicr::JoiningFetchAttributes& attributes) override;
 
-        void FetchCancelReceived(const std::shared_ptr<quicr::Session>& session, std::uint64_t request_id) override;
+        void FetchCancelReceived(const std::shared_ptr<quicr::Session>& session,
+                                 const quicr::RequestInfo& request) override;
 
         // -- quicr::SessionManager::Callbacks ------------------------------------------------------
 
