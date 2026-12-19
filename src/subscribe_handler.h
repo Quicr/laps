@@ -37,12 +37,9 @@ namespace laps {
         void SubgroupEnded(std::uint64_t group_id, std::uint64_t subgroup_id, bool reset) override;
 
         /// MoQT bytes forwarded by a peer, which still include the subgroup header.
-        /// `session_id` is the ingress peering session. A QUIC stream id is unique only on that session.
-        void PeerStreamDataReceived(std::uint64_t session_id,
-                                    uint64_t stream_id,
-                                    std::shared_ptr<const std::vector<uint8_t>> data,
-                                    bool is_new_stream);
-        void PeerStreamClosedReceived(std::uint64_t session_id, uint64_t stream_id, bool reset);
+        /// `stream_id` is assigned by moq-fabric and is unique across every peering session on this node.
+        void PeerStreamDataReceived(uint64_t stream_id, std::shared_ptr<const std::vector<uint8_t>> data, bool is_new_stream);
+        void PeerStreamClosedReceived(uint64_t stream_id, bool reset);
 
         void DgramDataRecv(std::shared_ptr<const std::vector<uint8_t>> data) override;
         void ObjectReceived(const quicr::ObjectHeaders& object_headers,
@@ -164,19 +161,13 @@ namespace laps {
             std::vector<std::uint8_t> pending_peer_bytes;
         };
 
-        /// Ingress peering session and the QUIC stream on that session.
-        using PeerStreamKey = std::pair<std::uint64_t, std::uint64_t>;
+        /// Stream id moq-fabric gave the ingress stream.
+        using PeerStreamKey = std::uint64_t;
 
         void ConsumeForwardedObjects(std::uint64_t group_id, std::uint64_t subgroup_id, SubgroupForwardState& subgroup);
-        void ProcessStartOfStreamData(std::uint64_t session_id,
-                                      uint64_t stream_id,
-                                      PeerStream& stream,
-                                      bool is_from_peer = false);
-        void DropPeerStream(std::uint64_t session_id, std::uint64_t stream_id, PeerStream& stream, const char* reason);
-        void CapturePeerStart(std::uint64_t session_id,
-                              uint64_t stream_id,
-                              PeerStream& stream,
-                              quicr::messages::StreamHeaderSubGroup& header);
+        void ProcessStartOfStreamData(uint64_t stream_id, PeerStream& stream, bool is_from_peer = false);
+        void DropPeerStream(std::uint64_t stream_id, PeerStream& stream, const char* reason);
+        void CapturePeerStart(uint64_t stream_id, PeerStream& stream, quicr::messages::StreamHeaderSubGroup& header);
         void StartPeeringForward(PeerStream& stream);
 
         void ForwardReceivedData(bool is_new_stream,
@@ -195,8 +186,7 @@ namespace laps {
         bool is_from_peer_{ false }; // Indicates that the subscribe handler was created by peer manager for recv data
 
         // Original receive buffers retained until the subgroup header is complete so they can be forwarded without
-        // copying when the track alias is unchanged. A QUIC stream id is reused across peering sessions, so the
-        // key is the ingress session and the stream.
+        // copying when the track alias is unchanged.
         std::map<PeerStreamKey, std::vector<std::shared_ptr<const std::vector<uint8_t>>>> pending_source_buffers_;
 
         std::map<std::pair<std::uint64_t, std::uint64_t>, SubgroupForwardState> open_subgroups_;

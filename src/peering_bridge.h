@@ -10,9 +10,13 @@
 
 namespace laps {
 
+    /// LAPS serves one MOQT scope. Fabric callbacks for any other scope are ignored.
+    inline constexpr moq::fabric::ScopeId kFabricScope{};
+
     inline moq::fabric::TrackName ToPeeringTrack(const quicr::FullTrackName& full)
     {
         moq::fabric::TrackName name;
+        name.scope_id = kFabricScope;
         name.name = full.name;
         for (const auto& entry : full.name_space.GetEntries()) {
             name.name_space.emplace_back(entry.begin(), entry.end());
@@ -45,7 +49,7 @@ namespace laps {
     }
 
     /**
-     * @brief Full-name hash moq-fabric uses for SendData, HasSubscribers, and Unsubscribe
+     * @brief Full-name hash moq-fabric uses with kFabricScope for SendData, HasSubscribers, and Unsubscribe
      *
      * @details moq-fabric hashes a namespace tuple by tuple: the first tuple is CityHash64, and each
      *      later tuple is CityHash64 of the previous hash followed by that tuple. libquicr hashes the

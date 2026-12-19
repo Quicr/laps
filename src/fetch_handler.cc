@@ -7,14 +7,14 @@
 #include <quicr/session.h>
 
 namespace laps {
-    FetchTrackHandler::FetchTrackHandler(const std::shared_ptr<quicr::PublishFetchHandler> publish_fetch_handler,
+    FetchTrackHandler::FetchTrackHandler(ObjectSink sink,
                                          const quicr::FullTrackName& full_track_name,
                                          std::uint8_t priority,
                                          const quicr::messages::Location& start_location,
                                          const quicr::messages::FetchEndLocation& end_location,
                                          quicr::messages::GroupOrder group_order)
       : quicr::FetchTrackHandler(full_track_name, priority, start_location, end_location, group_order)
-      , publish_fetch_handler_(std::move(publish_fetch_handler))
+      , sink_(std::move(sink))
     {
     }
 
@@ -23,9 +23,7 @@ namespace laps {
       quicr::BytesSpan data,
       [[maybe_unused]] std::optional<quicr::messages::StreamHeaderProperties> stream_mode)
     {
-        // The session has already parsed the fetch header, so the outbound fetch writes its own, using this
-        // handler's request id.
-        publish_fetch_handler_->PublishObject(object_headers, data);
+        sink_(object_headers, data);
     }
 
     void FetchTrackHandler::StatusChanged(Status status)
