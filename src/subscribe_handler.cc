@@ -16,6 +16,7 @@ namespace laps {
                                                  std::uint8_t priority,
                                                  std::optional<quicr::messages::GroupOrder> group_order,
                                                  ClientManager& server,
+                                                 std::uint64_t connection_id,
                                                  std::weak_ptr<quicr::Clock> tick_service,
                                                  bool is_publisher_initiated)
       : quicr::ForwardingSubscribeTrackHandler(full_track_name,
@@ -25,6 +26,7 @@ namespace laps {
                                                std::nullopt,
                                                is_publisher_initiated)
       , server_(server)
+      , connection_id_(connection_id)
       , tick_service_(std::move(tick_service))
     {
         tracked_properties_value_.emplace(12, 0);
@@ -106,10 +108,13 @@ namespace laps {
                 ? GetDeliveryTimeout().value_or(std::chrono::milliseconds(server_.config_.object_ttl_)).count()
                 : delivery_timeout.count(),
               start_location,
-              server_);
+              server_,
+              conn_handle);
 
             // Create a subscribe track that will be used by the relay to send to subscriber for matching objects
-            server_.BindPublisherTrack(conn_handle, GetConnectionId(), request_id, pub_track_h, false);
+            if (!server_.BindPublisherTrack(conn_handle, request_id, pub_track_h, false)) {
+                return;
+            }
 
             subscribers_.emplace(conn_handle, pub_track_h);
         } else {
