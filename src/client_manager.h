@@ -272,6 +272,15 @@ namespace laps {
                                     const quicr::SubscribeAttributes& attrs);
 
         /**
+         * @brief Check if a client connected to this relay publishes the track
+         *
+         * @param track_full_name       Full track name
+         *
+         * @return True when the track has a local publisher
+         */
+        bool HasLocalPublisher(const quicr::FullTrackName& track_full_name);
+
+        /**
          * @brief A group arrived for a track peering is waiting on
          *
          * @details When the arrived group satisfies the outstanding new-group request, peering is updated

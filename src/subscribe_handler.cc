@@ -10,6 +10,7 @@
 #include <quicr/handlers/forwarding_subscribe_track_handler.h>
 #include <quicr/messages/message_serialisation.h>
 #include <quicr/session.h>
+#include <quicr/utilities/defer.h>
 
 namespace laps {
     SubscribeTrackHandler::SubscribeTrackHandler(const quicr::FullTrackName& full_track_name,
@@ -160,6 +161,48 @@ namespace laps {
                 self->RunStreamsEnded();
             }
         }).detach();
+    }
+
+    void SubscribeTrackHandler::WhenPeerStreamsQuiet(std::chrono::milliseconds quiet,
+                                                     std::chrono::milliseconds max_wait,
+                                                     std::function<void()> done)
+    {
+        {
+            std::lock_guard _(streams_ended_mutex_);
+            streams_ended_ = std::move(done);
+        }
+
+        std::thread([weak_self = std::weak_ptr(std::static_pointer_cast<SubscribeTrackHandler>(shared_from_this())),
+                     quiet,
+                     max_wait] {
+            const auto deadline = std::chrono::steady_clock::now() + max_wait;
+            while (std::chrono::steady_clock::now() < deadline) {
+                {
+                    const auto self = weak_self.lock();
+                    if (!self) {
+                        return;
+                    }
+
+                    const std::chrono::steady_clock::time_point last_activity{ std::chrono::steady_clock::duration{
+                      self->last_peer_stream_activity_.load() } };
+                    if (self->open_peer_streams_.load() == 0 &&
+                        std::chrono::steady_clock::now() - last_activity >= quiet) {
+                        break;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+
+            if (const auto self = weak_self.lock()) {
+                self->RunStreamsEnded();
+            }
+        }).detach();
+    }
+
+    void SubscribeTrackHandler::NotePeerStreamActivity()
+    {
+        open_peer_streams_.store(peer_streams_.size());
+        last_peer_stream_activity_.store(std::chrono::steady_clock::now().time_since_epoch().count());
     }
 
     void SubscribeTrackHandler::RunStreamsEndedIfDone()
@@ -587,6 +630,8 @@ namespace laps {
                                                        std::shared_ptr<const std::vector<uint8_t>> data,
                                                        bool is_new_stream)
     {
+        defer(NotePeerStreamActivity());
+
         is_datagram_ = false;
         const PeerStreamKey key{ stream_id };
         auto [stream_it, inserted] = peer_streams_.try_emplace(key);
@@ -827,6 +872,9 @@ namespace laps {
     void SubscribeTrackHandler::DgramDataRecv(std::shared_ptr<const std::vector<uint8_t>> data)
     {
         is_datagram_ = true;
+        if (is_from_peer_) {
+            NotePeerStreamActivity();
+        }
 
         if (data->empty()) {
             return;
@@ -841,11 +889,26 @@ namespace laps {
         quicr::Bytes payload;
         bool end_of_group{ false };
 
+        const bool to_peers = subscribers_.contains(0) && !is_from_peer_ && GetTrackAlias().has_value();
+
+        // Peers never learn the publisher's default priority, so a datagram relying on it is sent with it explicit.
+        auto peer_data = data;
+        const auto set_peer_priority = [&](auto& msg, std::optional<std::uint8_t>& priority) {
+            if (!to_peers || priority.has_value()) {
+                return;
+            }
+            priority = GetPublisherDefaultPriority();
+            quicr::Bytes encoded;
+            encoded << msg;
+            peer_data = std::make_shared<const std::vector<std::uint8_t>>(std::move(encoded));
+        };
+
         if (quicr::messages::DatagramHeaderProperties(data->front()).status) {
             quicr::messages::ObjectDatagramStatus msg;
             if (!(dgram_buffer_ >> msg)) {
                 return;
             }
+            set_peer_priority(msg, msg.publisher_priority);
             headers.group_id = msg.group_id;
             headers.object_id = msg.object_id;
             headers.status = msg.status;
@@ -857,6 +920,7 @@ namespace laps {
             if (!(dgram_buffer_ >> msg)) {
                 return;
             }
+            set_peer_priority(msg, msg.priority);
             headers.group_id = msg.group_id;
             headers.object_id = msg.object_id;
             headers.status = quicr::ObjectStatus::kAvailable;
@@ -868,7 +932,7 @@ namespace laps {
         }
         headers.payload_length = payload.size();
 
-        if (subscribers_.contains(0) && !is_from_peer_ && GetTrackAlias().has_value()) { // Is peering subscribed
+        if (to_peers) {
             server_.peer_manager_.SendData(
               kFabricScope,
               FabricTrackHash(GetFullTrackName()),
@@ -877,7 +941,7 @@ namespace laps {
               moq::fabric::DataType::kDatagram,
               headers.group_id,
               0,
-              data);
+              peer_data);
         }
 
         subscribe_track_metrics_.objects_received++;
@@ -950,6 +1014,13 @@ namespace laps {
     {
         if (status == Status::kOk) {
             SPDLOG_INFO("Track alias: {0} is subscribed", GetTrackAlias().value());
+
+            // Peers only hear that a subscribed track ended through its withdraw, which needs an announce first.
+            // A PUBLISH is announced when it is received.
+            if (!announced_to_peers_ && !is_from_peer_ && GetConnectionId() != 0 && !IsPublisherInitiated()) {
+                announced_to_peers_ = true;
+                server_.AnnounceLocalTrack(GetFullTrackName());
+            }
         } else {
             std::string reason = "";
             switch (status) {
@@ -1006,6 +1077,8 @@ namespace laps {
 
     void SubscribeTrackHandler::PeerStreamClosedReceived(std::uint64_t stream_id, bool use_reset)
     {
+        defer(NotePeerStreamActivity());
+
         const PeerStreamKey key{ stream_id };
         pending_source_buffers_.erase(key);
 

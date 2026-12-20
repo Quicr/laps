@@ -7,6 +7,8 @@
 #include <quicr/handlers/forwarding_subscribe_track_handler.h>
 #include <quicr/messages/object.h>
 
+#include <atomic>
+#include <chrono>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -107,6 +109,17 @@ namespace laps {
         void WhenStreamsEnded(std::chrono::milliseconds max_wait, std::function<void()> done);
 
         /**
+         * @brief Run `done` once no peered stream of this track is open and none has had data for `quiet`
+         *
+         * @details A peer withdraws an ended track on its control stream, which can overtake the last data
+         *      streams. There is no stream count to wait for, so the streams have to go quiet instead. Runs
+         *      after `max_wait` if they never do.
+         */
+        void WhenPeerStreamsQuiet(std::chrono::milliseconds quiet,
+                                  std::chrono::milliseconds max_wait,
+                                  std::function<void()> done);
+
+        /**
          * @brief End the publication to each subscriber with PUBLISH_DONE
          */
         void EndSubscribers();
@@ -141,6 +154,9 @@ namespace laps {
         void SetTrackRanking(std::weak_ptr<TrackRanking> track_ranking) { track_ranking_ = std::move(track_ranking); }
 
         bool HasSubscribers() const { return !subscribers_.empty() || !sub_namespaces_.empty(); }
+
+        /// True once this relay announced the track to peers for this subscription.
+        bool AnnouncedToPeers() const { return announced_to_peers_; }
 
         /// A peering stand-in (connection 0) is not a local subscriber.
         bool HasLocalSubscribers() const;
@@ -205,9 +221,13 @@ namespace laps {
 
         void RunStreamsEndedIfDone();
         void RunStreamsEnded();
+        void NotePeerStreamActivity();
 
         std::uint64_t subgroups_started_{ 0 };
+        std::atomic_size_t open_peer_streams_{ 0 };
+        std::atomic<std::chrono::steady_clock::rep> last_peer_stream_activity_{ 0 };
         bool cache_continuity_checked_{ false };
+        std::atomic_bool announced_to_peers_{ false };
         std::mutex streams_ended_mutex_;
         std::function<void()> streams_ended_;
 

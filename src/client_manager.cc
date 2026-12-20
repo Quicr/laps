@@ -1969,7 +1969,10 @@ namespace laps {
             }
         }
 
-        state_.pub_subscribes_by_req_id.erase({ request_id, connection_handle });
+        // Peered tracks are not indexed by request id, and { 0, 0 } can belong to a relay-local publish.
+        if (connection_handle != 0) {
+            state_.pub_subscribes_by_req_id.erase({ request_id, connection_handle });
+        }
         lock.unlock();
 
         if (!have_publishers) {
@@ -2099,6 +2102,10 @@ namespace laps {
                                    track_fullname_hash);
 
                 UnsubscribeTrack(key.second, sub_to_pub_handler);
+                if (sub_to_pub_handler->AnnouncedToPeers()) {
+                    peer_manager_.Withdraw(ToPeeringTrack(sub_to_pub_handler->GetFullTrackName()),
+                                           moq::fabric::Announcement::kTrack);
+                }
                 remove_sub_pub.push_back(key);
             }
         }
@@ -2597,7 +2604,9 @@ namespace laps {
                 .on_response =
                   [completion, group_order](const peering::FetchResponse& response) {
                       if (const auto* accepted = std::get_if<peering::FetchAccepted>(&response)) {
-                          (*completion)(quicr::FetchResponse{ accepted->largest_location, group_order });
+                          (*completion)(quicr::FetchResponse{ .largest_location = accepted->largest_location,
+                                                              .publisher_default_group_order = group_order,
+                                                              .end_of_track = accepted->end_of_track });
                           return;
                       }
 
@@ -2712,6 +2721,15 @@ namespace laps {
         }
 
         return false;
+    }
+
+    bool ClientManager::HasLocalPublisher(const quicr::FullTrackName& track_full_name)
+    {
+        const auto track_hash = quicr::TrackHash(track_full_name).track_fullname_hash;
+
+        std::lock_guard _(state_.state_mutex);
+        const auto it = state_.pub_subscribes.lower_bound({ track_hash, 2 });
+        return it != state_.pub_subscribes.end() && it->first.first == track_hash;
     }
 
     void ClientManager::NotePeeringGroup(const quicr::FullTrackName& track_full_name, std::uint64_t group_id)
@@ -2923,9 +2941,31 @@ namespace laps {
                 RemoveLocalPublish(track_full_name, false, true);
                 return;
             }
-            // The publisher stopped this track. Local clients are still subscribed, so keep
-            // their subscribe and the peering subscribe. The track is unpublished to them.
-            // The next announce publishes it again on that same subscription.
+            // The fabric delivers a withdraw only while the origin is reachable, so the publisher ended this track.
+            // Without detached subscribers, end it for local subscribers as a local PUBLISH_DONE would.
+            if (!config_.detached_subs) {
+                std::shared_ptr<SubscribeTrackHandler> handler;
+                {
+                    std::lock_guard _(state_.state_mutex);
+                    if (const auto it = state_.pub_subscribes.find({ track_hash, 0 });
+                        it != state_.pub_subscribes.end()) {
+                        handler = it->second;
+                    }
+                }
+                if (handler) {
+                    handler->WhenPeerStreamsQuiet(std::chrono::milliseconds(kPeerStreamsQuietMs),
+                                                  std::chrono::milliseconds(kPublishDoneStreamsMaxWaitMs),
+                                                  [weak_self = weak_from_this(), handler] {
+                                                      if (const auto self = weak_self.lock()) {
+                                                          self->FinishPublishDone(0, 0, handler);
+                                                      }
+                                                  });
+                    return;
+                }
+            }
+
+            // Detached subscribers stay subscribed, along with the peering subscribe. The track is
+            // unpublished to them, and the next announce publishes it again on that same subscription.
             RemoveLocalPublish(track_full_name, false, true);
         }
     }
@@ -3085,8 +3125,9 @@ namespace laps {
 
         {
             std::lock_guard lock(pending->mutex);
-            if (!responder->Accept(
-                  { .largest_location = *upstream_largest, .publisher_group_order = request.group_order })) {
+            if (!responder->Accept({ .largest_location = *upstream_largest,
+                                     .publisher_group_order = request.group_order,
+                                     .end_of_track = track_handler->IsEndOfTrack() })) {
                 return;
             }
             for (const auto& [headers, data] : pending->objects) {

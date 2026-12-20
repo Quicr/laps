@@ -215,7 +215,10 @@ namespace laps {
                     publish_object_priority_ = priority;
                 }
 
-                server_.NotifyPeeringSubscribe(GetFullTrackName(), attrs);
+                // A peer may publish the same track name from another source, which would duplicate the objects.
+                if (!server_.HasLocalPublisher(GetFullTrackName())) {
+                    server_.NotifyPeeringSubscribe(GetFullTrackName(), attrs);
+                }
                 break;
             }
         }
