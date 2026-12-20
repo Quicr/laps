@@ -372,9 +372,10 @@ namespace laps::peering {
         /**
          * @brief End a session: close its channels, fail its fetches, and cancel its responses
          *
+         * @param key Taken by value: callers may pass the key of the session this erases
          * @param graceful Finish the control channel instead of resetting it
          */
-        void EndSessionLocked(const SessionKey& key,
+        void EndSessionLocked(SessionKey key,
                               std::uint64_t serial,
                               bool graceful,
                               const std::string& reason,
@@ -454,9 +455,9 @@ namespace laps::peering {
          * @brief Write what the session's streams have queued, as their flow control allows
          *
          * @details Frames without stream data go first. A requester holds its request streams until the peer's
-         *      SETUP has arrived.
+         *      SETUP has arrived. The key is taken by value, as a stopped stream can erase the response holding it.
          */
-        void FlushLocked(const SessionKey& key, std::uint64_t serial, Deferred& deferred)
+        void FlushLocked(SessionKey key, std::uint64_t serial, Deferred& deferred)
         {
             auto* session = FindSession(key, serial);
             if (session == nullptr || !session->control_out.has_value()) {
@@ -473,6 +474,10 @@ namespace laps::peering {
             std::vector<std::uint64_t> finished;
             if (session->peer_params.has_value()) {
                 for (auto& [stream_id, stream] : session->streams) {
+                    if (stream.send_done && stream.receive_done) {
+                        finished.push_back(stream_id);
+                        continue;
+                    }
                     if (stream.send_done || (stream.pending.empty() && !stream.fin_queued)) {
                         continue;
                     }
@@ -535,13 +540,27 @@ namespace laps::peering {
             }
 
             for (const auto stream_id : stopped) {
-                if (auto* current = FindSession(key, serial)) {
-                    if (const auto it = current->streams.find(stream_id); it != current->streams.end()) {
-                        routes.erase(*it->second.out_channel);
-                        it->second.out_channel.reset();
-                        it->second.send_done = true;
-                        StopSendingLocked(*current, stream_id, deferred);
-                    }
+                auto* current = FindSession(key, serial);
+                if (current == nullptr) {
+                    return;
+                }
+                const auto it = current->streams.find(stream_id);
+                if (it == current->streams.end() || !it->second.out_channel.has_value()) {
+                    continue;
+                }
+                routes.erase(*it->second.out_channel);
+                it->second.out_channel.reset();
+                it->second.send_done = true;
+                StopSendingLocked(*current, stream_id, deferred);
+
+                // StopSendingLocked can end the session.
+                current = FindSession(key, serial);
+                if (current == nullptr) {
+                    return;
+                }
+                if (const auto done = current->streams.find(stream_id);
+                    done != current->streams.end() && done->second.receive_done) {
+                    RetireStreamLocked(*current, stream_id);
                 }
             }
         }
@@ -1235,6 +1254,56 @@ namespace laps::peering {
             }
         }
 
+        /**
+         * @brief Open a request stream on a client session and write FETCH on it
+         *
+         * @return The fetch id, without callbacks yet, or nullopt if the write ended the session
+         */
+        std::optional<std::uint64_t> SendFetchLocked(Session& session, const FetchRequest& request, Deferred& deferred)
+        {
+            const auto key = session.key;
+            const auto serial = session.serial;
+            const auto fetch_id = next_fetch_id++;
+            const auto request_id = session.next_request_id;
+            session.next_request_id += 2;
+            const auto stream_id = session.OpenStream(false);
+            session.idle_deadline.reset();
+
+            auto& stream = session.AddStream(stream_id);
+            stream.fetch_id = fetch_id;
+            stream.pending = EncodeFetch({ .request_id = request_id,
+                                           .track_full_name = request.track_full_name,
+                                           .start = request.start,
+                                           .end = request.end,
+                                           .priority = request.priority,
+                                           .group_order = request.group_order });
+            session.request_fetch[request_id] = fetch_id;
+
+            auto& entry = requests[fetch_id];
+            entry.key = key;
+            entry.session = serial;
+            entry.request_id = request_id;
+            entry.stream_id = stream_id;
+            entry.request = request;
+            entry.deadline = Clock::now() + timeouts.response;
+
+            SPDLOG_LOGGER_DEBUG(logger,
+                                "Sending fetch {} to node {} as request {} for {} start {}:{} end group {}",
+                                fetch_id,
+                                moq::fabric::FormatNodeId(key.node_id),
+                                request_id,
+                                request.track_full_name.NamespaceStr(),
+                                request.start.group,
+                                request.start.object,
+                                request.end.group);
+
+            FlushLocked(key, serial, deferred);
+            if (!requests.contains(fetch_id)) {
+                return std::nullopt;
+            }
+            return fetch_id;
+        }
+
         void Cancel(std::uint64_t fetch_id)
         {
             Deferred deferred;
@@ -1711,51 +1780,25 @@ namespace laps::peering {
         // Callbacks never run inside Fetch: the caller may hold a lock they take.
         Deferred deferred;
         const SessionKey key{ node_id, kScope, true };
-        const auto session_it = state_->sessions.find(key);
-        auto* session = session_it != state_->sessions.end() ? &session_it->second
-                                                              : state_->OpenClientSessionLocked(node_id, deferred);
-        if (session == nullptr) {
-            state_->posted.insert(state_->posted.end(), deferred.begin(), deferred.end());
-            state_->cv.notify_all();
-            return std::nullopt;
+        std::optional<std::uint64_t> fetch_id;
+
+        // A reused session's control channel can be gone before its close is reported: retry on a new session.
+        for (int attempt = 0; attempt < 2 && !fetch_id.has_value(); ++attempt) {
+            const auto session_it = state_->sessions.find(key);
+            const bool reused = session_it != state_->sessions.end();
+            auto* session = reused ? &session_it->second : state_->OpenClientSessionLocked(node_id, deferred);
+            if (session == nullptr) {
+                break;
+            }
+            fetch_id = state_->SendFetchLocked(*session, request, deferred);
+            if (!reused) {
+                break;
+            }
+        }
+        if (fetch_id.has_value()) {
+            state_->requests.at(*fetch_id).callbacks = std::move(callbacks);
         }
 
-        const auto fetch_id = state_->next_fetch_id++;
-        const auto request_id = session->next_request_id;
-        session->next_request_id += 2;
-        const auto stream_id = session->OpenStream(false);
-        session->idle_deadline.reset();
-
-        auto& stream = session->AddStream(stream_id);
-        stream.fetch_id = fetch_id;
-        stream.pending = EncodeFetch({ .request_id = request_id,
-                                       .track_full_name = request.track_full_name,
-                                       .start = request.start,
-                                       .end = request.end,
-                                       .priority = request.priority,
-                                       .group_order = request.group_order });
-        session->request_fetch[request_id] = fetch_id;
-
-        auto& entry = state_->requests[fetch_id];
-        entry.key = key;
-        entry.session = session->serial;
-        entry.request_id = request_id;
-        entry.stream_id = stream_id;
-        entry.request = request;
-        entry.callbacks = std::move(callbacks);
-        entry.deadline = Clock::now() + state_->timeouts.response;
-
-        SPDLOG_LOGGER_DEBUG(state_->logger,
-                            "Sending fetch {} to node {} as request {} for {} start {}:{} end group {}",
-                            fetch_id,
-                            moq::fabric::FormatNodeId(node_id),
-                            request_id,
-                            request.track_full_name.NamespaceStr(),
-                            request.start.group,
-                            request.start.object,
-                            request.end.group);
-
-        state_->FlushLocked(key, session->serial, deferred);
         if (!deferred.empty()) {
             state_->posted.insert(state_->posted.end(), deferred.begin(), deferred.end());
             state_->cv.notify_all();

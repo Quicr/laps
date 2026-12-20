@@ -147,6 +147,9 @@ namespace {
 
         const Channel& Get(std::uint64_t channel_id) const { return channels_.at(channel_id); }
 
+        /// Close a channel without telling either end, as before the fabric reports the close.
+        void Sever(std::uint64_t channel_id) { channels_.at(channel_id).closed = true; }
+
         /// Queue what `source` sends on channels of `type` until Release.
         void Hold(std::uint64_t source, DataType type) { hold_ = { source, type }; }
 
@@ -1122,4 +1125,131 @@ TEST_CASE("an idle client session is reused, then closed")
     }
     pair.fabric.Pump();
     pair.CheckIdle();
+}
+
+TEST_CASE("closing an idle session at once leaves fetches to other nodes running")
+{
+    Pair pair;
+    constexpr std::uint64_t kSecondOrigin = 0x3333;
+    auto& second_node = pair.fabric.AddNode(kSecondOrigin);
+    PeerFetchTransport second(second_node, spdlog::default_logger(), Pair::Immediate());
+    second_node.transport = &second;
+
+    std::shared_ptr<FetchResponder> first_responder;
+    std::shared_ptr<FetchResponder> second_responder;
+    pair.origin.SetFetchHandler([&](std::shared_ptr<FetchResponder> r) { first_responder = std::move(r); });
+    second.SetFetchHandler([&](std::shared_ptr<FetchResponder> r) { second_responder = std::move(r); });
+
+    FetchResult first;
+    FetchResult other;
+    REQUIRE(pair.requester.Fetch(Pair::kOrigin, TestRequest(), Collect(first)).has_value());
+    REQUIRE(pair.requester.Fetch(kSecondOrigin, TestRequest(), Collect(other)).has_value());
+    pair.fabric.Pump();
+    REQUIRE(first_responder);
+    REQUIRE(second_responder);
+
+    REQUIRE(first_responder->Accept({ .largest_location = { 1, 0 } }));
+    REQUIRE(first_responder->Finish());
+    pair.fabric.Pump();
+    CHECK(first.dones == 1);
+    CHECK(other.dones == 0);
+    CHECK(pair.requester.ControlChannelCount() == 1);
+    CHECK(pair.requester.FetchCount() == 1);
+
+    REQUIRE(second_responder->Accept({ .largest_location = { 1, 0 } }));
+    REQUIRE(second_responder->Finish());
+    pair.fabric.Pump();
+    CHECK(other.dones == 1);
+    CHECK(other.done_reset == false);
+    CHECK(second.ControlChannelCount() == 0);
+    CHECK(second.FetchCount() == 0);
+    pair.CheckIdle();
+}
+
+TEST_CASE("requester stopping a finished response drops the data still queued")
+{
+    auto timeouts = Pair::Immediate();
+    timeouts.session_idle = std::chrono::seconds(30);
+    Pair pair(timeouts);
+    std::shared_ptr<FetchResponder> responder;
+    pair.origin.SetFetchHandler([&](std::shared_ptr<FetchResponder> r) { responder = std::move(r); });
+
+    FetchResult result;
+    auto callbacks = Collect(result);
+    callbacks.on_object = [](const quicr::ObjectHeaders&, quicr::BytesSpan) { return false; };
+    REQUIRE(pair.requester.Fetch(Pair::kOrigin, TestRequest(), std::move(callbacks)).has_value());
+    pair.fabric.Pump();
+    REQUIRE(responder);
+
+    // More than the requester's 4 MiB window is still queued when the response finishes.
+    REQUIRE(responder->Accept({ .largest_location = { 1, 5 } }));
+    const quicr::Bytes payload(1024 * 1024, 0x42);
+    for (std::uint64_t object = 0; object < 6; ++object) {
+        CHECK(responder->PublishObject(Object(1, object, payload.size()), payload));
+    }
+    CHECK(responder->Finish());
+    pair.fabric.Pump();
+
+    CHECK(result.dones == 1);
+    CHECK(result.done_reset == true);
+    CHECK(pair.requester.FetchCount() == 0);
+    CHECK(pair.origin.FetchCount() == 0);
+    const auto data = pair.fabric.Channels(Pair::kOrigin, DataType::kFetchNewStream);
+    REQUIRE(data.size() == 1);
+    CHECK(pair.fabric.Get(data[0]).closed);
+
+    // The session stays in use.
+    pair.origin.SetFetchHandler([](std::shared_ptr<FetchResponder> r) {
+        r->Accept({ .largest_location = { 1, 0 } });
+        r->Finish();
+    });
+    FetchResult next;
+    REQUIRE(pair.requester.Fetch(Pair::kOrigin, TestRequest(), Collect(next)).has_value());
+    pair.fabric.Pump();
+    CHECK(next.dones == 1);
+    CHECK(next.done_reset == false);
+    CHECK(pair.fabric.ChannelsCreated(DataType::kControlSignaling) == 2);
+}
+
+TEST_CASE("a fetch on a session whose control channel is gone goes out on a new session")
+{
+    auto timeouts = Pair::Immediate();
+    timeouts.session_idle = std::chrono::seconds(30);
+    Pair pair(timeouts);
+    pair.origin.SetFetchHandler([](std::shared_ptr<FetchResponder> r) {
+        r->Accept({ .largest_location = { 1, 0 } });
+        r->Finish();
+    });
+
+    FetchResult first;
+    REQUIRE(pair.requester.Fetch(Pair::kOrigin, TestRequest(), Collect(first)).has_value());
+    pair.fabric.Pump();
+    CHECK(first.dones == 1);
+
+    auto control = pair.fabric.FindChannel(Pair::kRequester, DataType::kControlSignaling);
+    REQUIRE(control.has_value());
+    pair.fabric.Sever(*control);
+
+    FetchResult second;
+    REQUIRE(pair.requester.Fetch(Pair::kOrigin, TestRequest(), Collect(second)).has_value());
+    pair.fabric.Pump();
+    REQUIRE(second.response.has_value());
+    CHECK(std::holds_alternative<FetchAccepted>(*second.response));
+    CHECK(second.dones == 1);
+    CHECK(second.done_reset == false);
+    CHECK(pair.fabric.Channels(Pair::kRequester, DataType::kControlSignaling).size() == 2);
+
+    // With no route for a new session, the fetch is not sent and no callback runs.
+    control = pair.fabric.FindChannel(Pair::kRequester, DataType::kControlSignaling);
+    REQUIRE(control.has_value());
+    pair.fabric.Sever(*control);
+    pair.fabric.route = false;
+
+    FetchResult third;
+    CHECK_FALSE(pair.requester.Fetch(Pair::kOrigin, TestRequest(), Collect(third)).has_value());
+    pair.fabric.Pump();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK(third.responses == 0);
+    CHECK(third.dones == 0);
+    CHECK(pair.requester.FetchCount() == 0);
 }
