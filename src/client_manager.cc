@@ -2550,7 +2550,7 @@ namespace laps {
         for (const auto origin : origins) {
             std::lock_guard _(peer_fetches_mutex_);
 
-            auto transaction = std::make_shared<std::uint64_t>(0);
+            auto peer_fetch_id = std::make_shared<std::uint64_t>(0);
             peering::FetchCallbacks callbacks{
                 .on_response =
                   [completion, group_order](const peering::FetchResponse& response) {
@@ -2580,11 +2580,11 @@ namespace laps {
                              status != quicr::PublishTrackHandler::PublishObjectStatus::kInternalError;
                   },
                 .on_done =
-                  [this, key, origin, transaction, pub_fetch_h, connection_handle](bool) {
+                  [this, key, origin, peer_fetch_id, pub_fetch_h, connection_handle](bool) {
                       {
                           std::lock_guard _(peer_fetches_mutex_);
                           const auto it = peer_fetches_.find(key);
-                          if (it != peer_fetches_.end() && it->second == std::pair{ origin, *transaction }) {
+                          if (it != peer_fetches_.end() && it->second == std::pair{ origin, *peer_fetch_id }) {
                               peer_fetches_.erase(it);
                           }
                       }
@@ -2592,20 +2592,20 @@ namespace laps {
                   },
             };
 
-            // peer_fetches_mutex_ is held, so on_done cannot run before the transaction is recorded.
-            const auto transaction_id = peer_fetch_.Fetch(origin, request, std::move(callbacks));
-            if (!transaction_id.has_value()) {
+            // peer_fetches_mutex_ is held, so on_done cannot run before the fetch id is recorded.
+            const auto fetch_id = peer_fetch_.Fetch(origin, request, std::move(callbacks));
+            if (!fetch_id.has_value()) {
                 continue;
             }
-            *transaction = *transaction_id;
-            peer_fetches_[key] = { origin, *transaction_id };
+            *peer_fetch_id = *fetch_id;
+            peer_fetches_[key] = { origin, *fetch_id };
 
             SPDLOG_LOGGER_DEBUG(LOGGER,
-                                "Fetch received conn_id: {} request_id: {}, sent to origin node {} transaction {}",
+                                "Fetch received conn_id: {} request_id: {}, sent to origin node {} as fetch {}",
                                 connection_handle,
                                 request_id,
                                 moq::fabric::FormatNodeId(origin),
-                                *transaction_id);
+                                *fetch_id);
             return true;
         }
 
@@ -2625,8 +2625,8 @@ namespace laps {
             }
         }
 
-        for (const auto& [node_id, transaction_id] : cancelled) {
-            peer_fetch_.CancelFetch(node_id, transaction_id);
+        for (const auto& [node_id, fetch_id] : cancelled) {
+            peer_fetch_.CancelFetch(node_id, fetch_id);
         }
     }
 

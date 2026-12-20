@@ -543,7 +543,7 @@ namespace laps {
         peering::FabricNodeChannels peer_channels_;
         peering::PeerFetchTransport peer_fetch_;
 
-        /// Fetches sent to peer relays: client connection and request id to origin node and transaction id
+        /// Fetches sent to peer relays: client connection and request id to origin node and fetch id
         std::mutex peer_fetches_mutex_;
         std::map<std::pair<std::uint64_t, std::uint64_t>, std::pair<std::uint64_t, std::uint64_t>> peer_fetches_;
         std::shared_ptr<quicr::Clock> tick_service_;
