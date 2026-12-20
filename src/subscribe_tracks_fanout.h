@@ -40,7 +40,8 @@ namespace laps {
           std::uint64_t track_full_name_hash,
           const quicr::ObjectHeaders& object_headers,
           quicr::BytesSpan data,
-          std::optional<quicr::messages::StreamHeaderProperties> stream_mode = std::nullopt);
+          std::optional<quicr::messages::StreamHeaderProperties> stream_mode = std::nullopt,
+          bool end_of_group = false);
 
         quicr::PublishTrackHandler::PublishObjectStatus ForwardPublishedData(
           std::uint64_t track_full_name_hash,

@@ -7,7 +7,9 @@
 #include <quicr/handlers/forwarding_subscribe_track_handler.h>
 #include <quicr/messages/object.h>
 
+#include <functional>
 #include <map>
+#include <mutex>
 #include <utility>
 
 namespace laps {
@@ -97,6 +99,19 @@ namespace laps {
         void RemoveSubscriber(std::uint64_t conn_handle);
 
         /**
+         * @brief Run `done` once every subgroup stream counted by the publisher's PUBLISH_DONE has ended
+         *
+         * @details PUBLISH_DONE can arrive before the last objects and FINs of the streams it counts. Runs
+         *      right away when no stream count is pending, and after `max_wait` if the streams never end.
+         */
+        void WhenStreamsEnded(std::chrono::milliseconds max_wait, std::function<void()> done);
+
+        /**
+         * @brief End the publication to each subscriber with PUBLISH_DONE
+         */
+        void EndSubscribers();
+
+        /**
          * @brief Tell the publisher to stop forwarding
          *
          * @details Sends one REQUEST_UPDATE with forward off. A later call while the handler
@@ -167,6 +182,12 @@ namespace laps {
         /// Stream id moq-fabric gave the ingress stream.
         using PeerStreamKey = std::uint64_t;
 
+        /// Cache the object and publish it to subscribers. `end_of_group` is the datagram end of group bit.
+        void FanoutObject(const quicr::ObjectHeaders& object_headers,
+                          quicr::BytesSpan data,
+                          std::optional<quicr::messages::StreamHeaderProperties> stream_mode,
+                          bool end_of_group);
+
         void ConsumeForwardedObjects(std::uint64_t group_id, std::uint64_t subgroup_id, SubgroupForwardState& subgroup);
         void ProcessStartOfStreamData(uint64_t stream_id, PeerStream& stream, bool is_from_peer = false);
         void DropPeerStream(std::uint64_t stream_id, PeerStream& stream, const char* reason);
@@ -181,6 +202,14 @@ namespace laps {
 
         void UpdateTrackedProperties(std::optional<quicr::Extensions> extensions,
                                      std::optional<quicr::Extensions> immutable_extensions);
+
+        void RunStreamsEndedIfDone();
+        void RunStreamsEnded();
+
+        std::uint64_t subgroups_started_{ 0 };
+        bool cache_continuity_checked_{ false };
+        std::mutex streams_ended_mutex_;
+        std::function<void()> streams_ended_;
 
         ClientManager& server_;
         const std::uint64_t connection_id_;

@@ -144,6 +144,60 @@ namespace laps {
         }
     }
 
+    void SubscribeTrackHandler::WhenStreamsEnded(std::chrono::milliseconds max_wait, std::function<void()> done)
+    {
+        {
+            std::lock_guard _(streams_ended_mutex_);
+            streams_ended_ = std::move(done);
+        }
+
+        RunStreamsEndedIfDone();
+
+        std::thread([weak_self = std::weak_ptr(std::static_pointer_cast<SubscribeTrackHandler>(shared_from_this())),
+                     max_wait] {
+            std::this_thread::sleep_for(max_wait);
+            if (const auto self = weak_self.lock()) {
+                self->RunStreamsEnded();
+            }
+        }).detach();
+    }
+
+    void SubscribeTrackHandler::RunStreamsEndedIfDone()
+    {
+        const auto stream_count = GetPublishDoneStreamCount();
+        if (stream_count.has_value() && (subgroups_started_ < *stream_count || !open_subgroups_.empty())) {
+            return;
+        }
+
+        RunStreamsEnded();
+    }
+
+    void SubscribeTrackHandler::RunStreamsEnded()
+    {
+        std::function<void()> done;
+        {
+            std::lock_guard _(streams_ended_mutex_);
+            done = std::exchange(streams_ended_, nullptr);
+        }
+
+        if (done) {
+            done();
+        }
+    }
+
+    void SubscribeTrackHandler::EndSubscribers()
+    {
+        for (auto it = subscribers_.begin(); it != subscribers_.end();) {
+            if (it->first == 0 || !it->second) {
+                ++it;
+                continue;
+            }
+
+            server_.UnbindPublisherTrack(it->first, GetConnectionId(), it->second, true);
+            it = subscribers_.erase(it);
+        }
+    }
+
     void SubscribeTrackHandler::PausePublisher()
     {
         // Leave runs this from removing the peer subscriber and again from the publisher
@@ -242,6 +296,14 @@ namespace laps {
                                                quicr::BytesSpan data,
                                                std::optional<quicr::messages::StreamHeaderProperties> stream_mode)
     {
+        FanoutObject(object_headers, data, stream_mode, false);
+    }
+
+    void SubscribeTrackHandler::FanoutObject(const quicr::ObjectHeaders& object_headers,
+                                             quicr::BytesSpan data,
+                                             std::optional<quicr::messages::StreamHeaderProperties> stream_mode,
+                                             bool end_of_group)
+    {
         // Admin requests are consumed here, including a copy that arrived through peering.
         if (server_.DispatchAdminObject(GetFullTrackName(), data)) {
             return;
@@ -276,6 +338,15 @@ namespace laps {
 
             auto& cache_entry = server_.cache_.at(GetTrackAlias().value());
 
+            // A publisher that restarts the track begins again below the cached groups, which are then stale.
+            if (!cache_continuity_checked_) {
+                cache_continuity_checked_ = true;
+                if (const auto& last = cache_entry.Last();
+                    last && !last->empty() && last->rbegin()->headers.group_id > object_headers.group_id) {
+                    cache_entry.Clear();
+                }
+            }
+
             if (auto group = cache_entry.Get(object_headers.group_id)) {
                 group->insert(std::move(object));
             } else {
@@ -287,7 +358,7 @@ namespace laps {
             // Fanout object to subscribe namespaces
             for (const auto [_, conn_subs] : sub_namespaces_) {
                 for (const auto& [_, handler] : conn_subs) {
-                    handler->PublishObject(GetTrackAlias().value(), object_headers, data, stream_mode);
+                    handler->PublishObject(GetTrackAlias().value(), object_headers, data, stream_mode, end_of_group);
                 }
             }
 
@@ -301,9 +372,10 @@ namespace laps {
                 pub_handler->SetDefaultTrackMode(is_datagram_ ? quicr::TrackMode::kDatagram
                                                               : quicr::TrackMode::kStream);
 
-                if (object.headers.group_id >= pub_handler->start_location_.group &&
-                    object.headers.object_id >= pub_handler->start_location_.object) {
-                    pub_handler->PublishObject(object_headers, data, stream_mode);
+                if (object_headers.group_id > pub_handler->start_location_.group ||
+                    (object_headers.group_id == pub_handler->start_location_.group &&
+                     object_headers.object_id >= pub_handler->start_location_.object)) {
+                    pub_handler->PublishRelayedObject(object_headers, data, stream_mode, end_of_group);
                 }
             }
         } catch (const std::exception& e) {
@@ -371,9 +443,17 @@ namespace laps {
             return;
         }
 
+        /*
+         * A header without a priority inherits the default the publisher gave this relay. Subscribers and
+         * peers were given the relay's default instead, so every forwarded header carries the priority.
+         */
+        const quicr::messages::StreamHeaderProperties forward_properties(
+          properties.extensions, properties.subgroup_id_mode, properties.end_of_group, false, properties.first_object);
+
+        ++subgroups_started_;
         auto& subgroup = open_subgroups_[key];
-        subgroup.properties.emplace(properties);
-        subgroup.priority = priority;
+        subgroup.properties.emplace(forward_properties);
+        subgroup.priority = priority.value_or(GetPublisherDefaultPriority());
 
         if (!GetTrackAlias().has_value()) {
             SPDLOG_DEBUG("Subgroup started without a track alias");
@@ -382,15 +462,13 @@ namespace laps {
 
         // The alias in the publisher's header belongs to that session. Subscribers and peers use this one.
         quicr::messages::StreamHeaderSubGroup header;
-        header.properties.emplace(properties);
+        header.properties.emplace(forward_properties);
         header.track_alias = *GetTrackAlias();
         header.group_id = group_id;
-        if (properties.subgroup_id_mode == quicr::messages::SubgroupIdType::kExplicit) {
+        if (forward_properties.subgroup_id_mode == quicr::messages::SubgroupIdType::kExplicit) {
             header.subgroup_id = subgroup_id;
         }
-        if (!properties.default_priority) {
-            header.publisher_priority = priority;
-        }
+        header.publisher_priority = subgroup.priority;
 
         auto bytes = std::make_shared<quicr::Bytes>();
         *bytes << header;
@@ -501,6 +579,8 @@ namespace laps {
                 handler->EndSubgroup(group_id, subgroup_id, !reset);
             }
         }
+
+        RunStreamsEndedIfDone();
     }
 
     void SubscribeTrackHandler::PeerStreamDataReceived(uint64_t stream_id,
@@ -748,39 +828,61 @@ namespace laps {
     {
         is_datagram_ = true;
 
+        if (data->empty()) {
+            return;
+        }
+
         dgram_buffer_.Clear();
         dgram_buffer_.Push(*data);
 
-        quicr::messages::ObjectDatagram msg;
-        if (dgram_buffer_ >> msg) {
-            if (subscribers_.contains(0) && !is_from_peer_ && GetTrackAlias().has_value()) { // Is peering subscribed
-                server_.peer_manager_.SendData(
-                  kFabricScope,
-                  FabricTrackHash(GetFullTrackName()),
-                  GetSubscriberPriority(),
-                  GetDeliveryTimeout().value_or(std::chrono::milliseconds(kDefaultObjectTtl)).count(),
-                  moq::fabric::DataType::kDatagram,
-                  msg.group_id,
-                  0,
-                  data);
-            }
+        quicr::ObjectHeaders headers{};
+        headers.subgroup_id = 0; // datagrams don't have subgroups
+        headers.track_mode = quicr::TrackMode::kDatagram;
+        quicr::Bytes payload;
+        bool end_of_group{ false };
 
-            subscribe_track_metrics_.objects_received++;
-            subscribe_track_metrics_.bytes_received += msg.payload.size();
-            ObjectReceived(
-              {
-                msg.group_id,
-                msg.object_id,
-                0, // datagrams don't have subgroups
-                msg.payload.size(),
-                quicr::ObjectStatus::kAvailable,
-                msg.priority,
-                std::nullopt,
-                quicr::TrackMode::kDatagram,
-                msg.extensions,
-              },
-              msg.payload);
+        if (quicr::messages::DatagramHeaderProperties(data->front()).status) {
+            quicr::messages::ObjectDatagramStatus msg;
+            if (!(dgram_buffer_ >> msg)) {
+                return;
+            }
+            headers.group_id = msg.group_id;
+            headers.object_id = msg.object_id;
+            headers.status = msg.status;
+            headers.priority = msg.publisher_priority.value_or(GetPublisherDefaultPriority());
+            headers.extensions = std::move(msg.extensions);
+            headers.immutable_extensions = std::move(msg.immutable_extensions);
+        } else {
+            quicr::messages::ObjectDatagram msg;
+            if (!(dgram_buffer_ >> msg)) {
+                return;
+            }
+            headers.group_id = msg.group_id;
+            headers.object_id = msg.object_id;
+            headers.status = quicr::ObjectStatus::kAvailable;
+            headers.priority = msg.priority.value_or(GetPublisherDefaultPriority());
+            headers.extensions = std::move(msg.extensions);
+            headers.immutable_extensions = std::move(msg.immutable_extensions);
+            payload = std::move(msg.payload);
+            end_of_group = msg.end_of_group;
         }
+        headers.payload_length = payload.size();
+
+        if (subscribers_.contains(0) && !is_from_peer_ && GetTrackAlias().has_value()) { // Is peering subscribed
+            server_.peer_manager_.SendData(
+              kFabricScope,
+              FabricTrackHash(GetFullTrackName()),
+              GetSubscriberPriority(),
+              GetDeliveryTimeout().value_or(std::chrono::milliseconds(kDefaultObjectTtl)).count(),
+              moq::fabric::DataType::kDatagram,
+              headers.group_id,
+              0,
+              data);
+        }
+
+        subscribe_track_metrics_.objects_received++;
+        subscribe_track_metrics_.bytes_received += payload.size();
+        FanoutObject(headers, payload, std::nullopt, end_of_group);
     }
 
     void SubscribeTrackHandler::ForwardReceivedData(bool is_new_stream,

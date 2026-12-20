@@ -22,6 +22,7 @@ namespace laps {
     constexpr uint32_t kDefaultCacheTimeQueueObjectTtl = 6'000;
     constexpr uint32_t kDefaultSubscriptionRefreshIntervalMs = 500;
     constexpr uint32_t kFetchUpstreamMaxWaitMs = 2000;
+    constexpr uint32_t kPublishDoneStreamsMaxWaitMs = 2000;
     constexpr uint64_t kDefaultTickSleepDelayUs = 333;
 
     class Config

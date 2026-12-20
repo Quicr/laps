@@ -36,6 +36,20 @@ namespace laps {
 
         void EndSubgroup(uint64_t group_id, uint64_t subgroup_id, bool completed) override;
 
+        /**
+         * @brief Publish an object received from a publisher, keeping the priority and framing it arrived with
+         *
+         * @param object_headers        Object headers, with the priority already resolved against the
+         *                              publisher's default
+         * @param data                  Object payload
+         * @param stream_mode           Subgroup header properties of a stream object
+         * @param end_of_group          Whether a datagram carried the end of group bit
+         */
+        PublishObjectStatus PublishRelayedObject(const quicr::ObjectHeaders& object_headers,
+                                                 quicr::BytesSpan data,
+                                                 std::optional<quicr::messages::StreamHeaderProperties> stream_mode,
+                                                 bool end_of_group = false);
+
         static std::shared_ptr<PublishTrackHandler> Create(const quicr::FullTrackName& full_track_name,
                                                            quicr::TrackMode track_mode,
                                                            uint8_t publisher_priority,

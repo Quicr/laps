@@ -481,6 +481,11 @@ namespace laps {
          */
         void ReleaseTrackedHandlers();
 
+        /// Publisher ended the track. Remove its state and end the track for its subscribers.
+        void FinishPublishDone(std::uint64_t connection_handle,
+                               std::uint64_t request_id,
+                               const std::shared_ptr<SubscribeTrackHandler>& publisher_handler);
+
         using FetchReply = quicr::Reply<const quicr::FetchResponse, quicr::FetchErrorCode>;
 
         FetchReply FetchReceived(std::uint64_t connection_handle,
@@ -508,7 +513,7 @@ namespace laps {
                                        const std::function<bool(const CacheObject&)>& publish);
 
         /// Connection of a QUIC publisher for the track, or zero when only peering or nobody has it.
-        std::uint64_t LocalPublisherConnection(std::uint64_t track_fullname_hash);
+        std::uint64_t LocalPublisherConnection(const quicr::FullTrackName& track_full_name);
 
         /**
          * @brief Send the fetch to the relay that originates the track
