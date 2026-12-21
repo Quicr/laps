@@ -228,11 +228,11 @@ namespace laps {
                 }
 
                 if (extensions->contains(prop)) {
-                    update(prop, value, uint64_t(quicr::UintVar(extensions->at(prop).front())));
+                    update(prop, value, quicr::FromBytes<std::uint64_t>(extensions->at(prop).front()));
                     continue;
                 }
                 if (immutable_extensions.has_value() && immutable_extensions->contains(prop)) {
-                    update(prop, value, uint64_t(quicr::UintVar(immutable_extensions->at(prop).front())));
+                    update(prop, value, quicr::FromBytes<std::uint64_t>(immutable_extensions->at(prop).front()));
                 }
             }
         }
@@ -553,7 +553,7 @@ namespace laps {
             }
 
             ProcessStartOfStreamData(session_id, stream_id, stream, true);
-        } catch (const quicr::messages::ProtocolViolationException& ex) {
+        } catch (const std::exception& ex) {
             DropPeerStream(session_id, stream_id, stream_it->second, ex.what());
         }
     }
