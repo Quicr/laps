@@ -346,14 +346,16 @@ namespace laps {
         bytes << object;
 
         auto encoded = std::make_shared<std::vector<std::uint8_t>>(bytes.begin(), bytes.end());
-        server_.peer_manager_.SendData(fabric_hash,
+        server_.peer_manager_.SendData(kFabricScope,
+                                       fabric_hash,
                                        priority,
                                        ttl,
                                        moq::fabric::DataType::kNewStream,
                                        object_headers.group_id,
                                        object_headers.subgroup_id,
                                        encoded);
-        server_.peer_manager_.EndSubgroup(fabric_hash, object_headers.group_id, object_headers.subgroup_id, false);
+        server_.peer_manager_.EndSubgroup(
+          kFabricScope, fabric_hash, object_headers.group_id, object_headers.subgroup_id, false);
     }
 
     void SubscribeTrackHandler::SubgroupStarted(std::uint64_t group_id,
@@ -487,7 +489,7 @@ namespace laps {
             if (conn_handle == 0) {
                 if (GetTrackAlias().has_value()) {
                     server_.peer_manager_.EndSubgroup(
-                      FabricTrackHash(GetFullTrackName()), group_id, subgroup_id, reset);
+                      kFabricScope, FabricTrackHash(GetFullTrackName()), group_id, subgroup_id, reset);
                 }
             } else {
                 pub_handler->EndSubgroup(group_id, subgroup_id, !reset);
@@ -501,13 +503,12 @@ namespace laps {
         }
     }
 
-    void SubscribeTrackHandler::PeerStreamDataReceived(std::uint64_t session_id,
-                                                       uint64_t stream_id,
+    void SubscribeTrackHandler::PeerStreamDataReceived(uint64_t stream_id,
                                                        std::shared_ptr<const std::vector<uint8_t>> data,
                                                        bool is_new_stream)
     {
         is_datagram_ = false;
-        const PeerStreamKey key{ session_id, stream_id };
+        const PeerStreamKey key{ stream_id };
         auto [stream_it, inserted] = peer_streams_.try_emplace(key);
 
         if (!inserted && stream_it->second.dropped) {
@@ -517,22 +518,20 @@ namespace laps {
         try {
             if (is_new_stream) {
                 if (!inserted) {
-                    SPDLOG_ERROR(
-                      "Peer stream data got a new stream for existing session {} stream {}", session_id, stream_id);
+                    SPDLOG_ERROR("Peer stream data got a new stream for existing stream {}", stream_id);
                     return;
                 }
 
                 stream_it->second.buffer.Push(*data);
                 stream_it->second.buffer.InitAny<quicr::messages::StreamHeaderSubGroup>();
                 pending_source_buffers_.emplace(key, std::vector{ std::move(data) });
-                ProcessStartOfStreamData(session_id, stream_id, stream_it->second, true);
+                ProcessStartOfStreamData(stream_id, stream_it->second, true);
                 return;
             }
 
             if (inserted) {
                 peer_streams_.erase(stream_it);
-                SPDLOG_ERROR(
-                  "Peer stream data had no stream for expected session {} stream {}", session_id, stream_id);
+                SPDLOG_ERROR("Peer stream data had no stream for expected stream {}", stream_id);
                 return;
             }
 
@@ -552,26 +551,19 @@ namespace laps {
                 ForwardReceivedData(false, stream.current_group_id, stream.current_subgroup_id, data, false);
             }
 
-            ProcessStartOfStreamData(session_id, stream_id, stream, true);
+            ProcessStartOfStreamData(stream_id, stream, true);
         } catch (const quicr::messages::ProtocolViolationException& ex) {
-            DropPeerStream(session_id, stream_id, stream_it->second, ex.what());
+            DropPeerStream(stream_id, stream_it->second, ex.what());
         }
     }
 
-    void SubscribeTrackHandler::DropPeerStream(std::uint64_t session_id,
-                                               std::uint64_t stream_id,
-                                               PeerStream& stream,
-                                               const char* reason)
+    void SubscribeTrackHandler::DropPeerStream(std::uint64_t stream_id, PeerStream& stream, const char* reason)
     {
         const auto& track = GetFullTrackName();
-        SPDLOG_ERROR("Dropping peer session {} stream {} for track {} ({}): {}",
-                     session_id,
-                     stream_id,
-                     track.NamespaceStr(),
-                     track.NameStr(),
-                     reason);
+        SPDLOG_ERROR(
+          "Dropping peer stream {} for track {} ({}): {}", stream_id, track.NamespaceStr(), track.NameStr(), reason);
 
-        pending_source_buffers_.erase(PeerStreamKey{ session_id, stream_id });
+        pending_source_buffers_.erase(PeerStreamKey{ stream_id });
         stream.buffer.Clear();
         stream.pending_peer_bytes.clear();
 
@@ -582,7 +574,7 @@ namespace laps {
                 if (conn_handle == 0) {
                     if (GetTrackAlias().has_value()) {
                         server_.peer_manager_.EndSubgroup(
-                          FabricTrackHash(GetFullTrackName()), group_id, subgroup_id, true);
+                          kFabricScope, FabricTrackHash(GetFullTrackName()), group_id, subgroup_id, true);
                     }
                 } else {
                     pub_handler->EndSubgroup(group_id, subgroup_id, false);
@@ -601,12 +593,11 @@ namespace laps {
         stream.dropped = true;
     }
 
-    void SubscribeTrackHandler::CapturePeerStart(std::uint64_t session_id,
-                                                 uint64_t stream_id,
+    void SubscribeTrackHandler::CapturePeerStart(uint64_t stream_id,
                                                  PeerStream& stream,
                                                  quicr::messages::StreamHeaderSubGroup& header)
     {
-        const auto pending_it = pending_source_buffers_.find(PeerStreamKey{ session_id, stream_id });
+        const auto pending_it = pending_source_buffers_.find(PeerStreamKey{ stream_id });
         if (pending_it == pending_source_buffers_.end()) {
             return;
         }
@@ -655,14 +646,11 @@ namespace laps {
         stream.pending_peer_bytes.clear();
     }
 
-    void SubscribeTrackHandler::ProcessStartOfStreamData(std::uint64_t session_id,
-                                                         uint64_t stream_id,
-                                                         PeerStream& stream,
-                                                         bool is_from_peer)
+    void SubscribeTrackHandler::ProcessStartOfStreamData(uint64_t stream_id, PeerStream& stream, bool is_from_peer)
     {
         auto& s_hdr = stream.buffer.GetAny<quicr::messages::StreamHeaderSubGroup>();
         if (!stream.header_parsed) {
-            const auto pending_it = pending_source_buffers_.find(PeerStreamKey{ session_id, stream_id });
+            const auto pending_it = pending_source_buffers_.find(PeerStreamKey{ stream_id });
             if (pending_it == pending_source_buffers_.end()) {
                 return;
             }
@@ -679,7 +667,7 @@ namespace laps {
 
             stream.header_parsed = true;
             stream.current_group_id = s_hdr.group_id;
-            CapturePeerStart(session_id, stream_id, stream, s_hdr);
+            CapturePeerStart(stream_id, stream, s_hdr);
 
             // kSetFromFirstObject leaves the id out of the header. Opening the peering stream before
             // the first object would record it under subgroup 0, and the later close would miss it.
@@ -767,6 +755,7 @@ namespace laps {
         if (dgram_buffer_ >> msg) {
             if (subscribers_.contains(0) && !is_from_peer_ && GetTrackAlias().has_value()) { // Is peering subscribed
                 server_.peer_manager_.SendData(
+                  kFabricScope,
                   FabricTrackHash(GetFullTrackName()),
                   GetSubscriberPriority(),
                   GetDeliveryTimeout().value_or(std::chrono::milliseconds(kDefaultObjectTtl)).count(),
@@ -837,6 +826,7 @@ namespace laps {
             if (conn_handle == 0) { // from peer
                 if (forward_to_peers) {
                     server_.peer_manager_.SendData(
+                      kFabricScope,
                       FabricTrackHash(GetFullTrackName()),
                       GetSubscriberPriority(),
                       GetDeliveryTimeout().value_or(std::chrono::milliseconds(kDefaultObjectTtl)).count(),
@@ -912,11 +902,9 @@ namespace laps {
         }
     }
 
-    void SubscribeTrackHandler::PeerStreamClosedReceived(std::uint64_t session_id,
-                                                         std::uint64_t stream_id,
-                                                         bool use_reset)
+    void SubscribeTrackHandler::PeerStreamClosedReceived(std::uint64_t stream_id, bool use_reset)
     {
-        const PeerStreamKey key{ session_id, stream_id };
+        const PeerStreamKey key{ stream_id };
         pending_source_buffers_.erase(key);
 
         auto stream_it = peer_streams_.find(key);
@@ -933,7 +921,8 @@ namespace laps {
             if (conn_handle == 0) {
                 // Only a stream that was opened under this group and subgroup has one to close.
                 if (stream_it->second.peering_started && GetTrackAlias().has_value()) {
-                    server_.peer_manager_.EndSubgroup(FabricTrackHash(GetFullTrackName()),
+                    server_.peer_manager_.EndSubgroup(kFabricScope,
+                                                      FabricTrackHash(GetFullTrackName()),
                                                       stream_it->second.current_group_id,
                                                       stream_it->second.current_subgroup_id,
                                                       use_reset);

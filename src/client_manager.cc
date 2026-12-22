@@ -29,6 +29,8 @@ namespace laps {
       , config_(config)
       , server_config_(cfg)
       , peer_manager_(peer_manager)
+      , peer_channels_(peer_manager)
+      , peer_fetch_(peer_channels_, config.logger_)
       , tick_service_(config.tick_service_)
       , metrics_publisher_(*this, config)
       , admin_service_(*this, config)
@@ -57,6 +59,12 @@ namespace laps {
         metrics_publisher_.Start();
         admin_service_.Start();
 
+        peer_fetch_.SetFetchHandler([weak_self = weak_from_this()](std::shared_ptr<peering::FetchResponder> responder) {
+            if (const auto self = weak_self.lock()) {
+                self->PeerFetchReceived(std::move(responder));
+            }
+        });
+
         session_manager_ = std::make_unique<quicr::SessionManager>(
           std::static_pointer_cast<quicr::SessionManager::Callbacks>(shared_from_this()),
           tick_service_,
@@ -75,6 +83,7 @@ namespace laps {
          * state that is about to be released. The session manager is next so its thread stops dispatching.
          */
         peer_manager_.SetDelegate(nullptr);
+        peer_fetch_.Stop();
 
         session_manager_.reset();
 
@@ -178,6 +187,7 @@ namespace laps {
 
         metrics_publisher_.RemoveConnection(connection_handle);
         PurgeConnectionNamespaces(connection_handle);
+        CancelPeerFetches(connection_handle);
 
         // Subscriptions are keyed by the connection, not by a live session. The session was
         // already dropped above, so a later lookup cannot be what removes them.
@@ -1448,10 +1458,6 @@ namespace laps {
             sub_track_handler->SetFromPeer();
         }
 
-        if (publish_attributes.dynamic_groups) {
-            sub_track_handler->SupportNewGroupRequest(true);
-        }
-
         if (session) {
             sub_track_handler->SetDeliveryTimeout(std::chrono::milliseconds(config_.object_ttl_));
             session->BindSubscriberTrack({ connection_handle, request_id }, publish_attributes, sub_track_handler);
@@ -1474,7 +1480,8 @@ namespace laps {
         }
 
         // Check if there are any subscribers
-        bool has_peer_subs{ peer_manager_.HasSubscribers(FabricTrackHash(publish_attributes.track_full_name)) };
+        bool has_peer_subs{ peer_manager_.HasSubscribers(kFabricScope,
+                                                         FabricTrackHash(publish_attributes.track_full_name)) };
         bool has_subs{ has_peer_subs };
 
         if (has_peer_subs) {
@@ -2030,7 +2037,7 @@ namespace laps {
         // A forwarding entry means some peer should still receive objects. That must keep the
         // publisher going. It must not keep this relay's own upstream subscribe after every local
         // client has gone, or the publisher relay still has a peer to send to.
-        const bool peers_want_data = peer_manager_.HasSubscribers(fabric_hash);
+        const bool peers_want_data = peer_manager_.HasSubscribers(kFabricScope, fabric_hash);
         if (!peers_want_data) {
             PeerUnsubscribeTrack(track_fullname_hash);
         }
@@ -2078,7 +2085,7 @@ namespace laps {
 
         if (!has_local_subs) {
             ForgetPeeringSubscribe(track_fullname_hash);
-            peer_manager_.Unsubscribe(fabric_hash);
+            peer_manager_.Unsubscribe(kFabricScope, fabric_hash);
         }
     }
 
@@ -2194,37 +2201,99 @@ namespace laps {
         return quicr::messages::Location{ .group = largest_group_id.value(), .object = largest_object_id.value() };
     }
 
-    quicr::Reply<const quicr::FetchResponse, quicr::FetchErrorCode> ClientManager::FetchReceived(
-      std::uint64_t connection_handle,
-      uint64_t request_id,
-      const quicr::FullTrackName& track_full_name,
-      uint8_t priority,
-      std::optional<quicr::messages::GroupOrder> group_order,
-      quicr::messages::Location start,
-      quicr::messages::FetchEndLocation end)
+    std::vector<std::set<CacheObject>> ClientManager::CachedGroups(std::uint64_t track_fullname_hash,
+                                                                   std::uint64_t start_group,
+                                                                   std::uint64_t end_group)
     {
-        using Reply = quicr::Reply<const quicr::FetchResponse, quicr::FetchErrorCode>;
+        // Copy the groups while the cache lock is held. Senders publish from that copy, so they do not
+        // read sets that object insertion is still mutating.
+        std::vector<std::set<CacheObject>> groups;
+        std::lock_guard cache_lock(cache_mutex_);
+        const auto cache_entry_it = cache_.find(track_fullname_hash);
+        if (cache_entry_it != cache_.end()) {
+            for (const auto& group : cache_entry_it->second.Get(start_group, end_group)) {
+                if (group) {
+                    groups.push_back(*group);
+                }
+            }
+        }
+        return groups;
+    }
+
+    bool ClientManager::ForEachFetchObject(const std::vector<std::set<CacheObject>>& groups,
+                                           const quicr::messages::Location& start,
+                                           const quicr::messages::FetchEndLocation& end,
+                                           quicr::messages::GroupOrder group_order,
+                                           const std::function<bool(const CacheObject&)>& publish)
+    {
+        const auto publish_group = [&](const std::set<CacheObject>& group) {
+            for (const auto& object : group) {
+                // Start at start object id
+                if (start.group == object.headers.group_id && start.object > object.headers.object_id) {
+                    continue;
+                }
+
+                // Skip past end object, unless end object is zero
+                if (end.object.has_value() && object.headers.group_id == end.group &&
+                    object.headers.object_id > *end.object) {
+                    continue;
+                }
+
+                if (!publish(object)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        // Fetch objects are delta encoded against the previously sent object, so groups have to be
+        // sent in the requested group order. Object IDs remain ascending within a group.
+        if (group_order == quicr::messages::GroupOrder::kDescending) {
+            for (auto entry_it = groups.rbegin(); entry_it != groups.rend(); ++entry_it) {
+                if (!publish_group(*entry_it)) {
+                    return false;
+                }
+            }
+        } else {
+            for (const auto& entry : groups) {
+                if (!publish_group(entry)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    std::uint64_t ClientManager::LocalPublisherConnection(std::uint64_t track_fullname_hash)
+    {
+        // Connection 0 holds the handler that receives the track from peering.
+        std::lock_guard _(state_.state_mutex);
+        for (auto it = state_.pub_subscribes.lower_bound({ track_fullname_hash, 0 });
+             it != state_.pub_subscribes.end() && it->first.first == track_fullname_hash;
+             ++it) {
+            if (it->first.second != 0) {
+                return it->first.second; // TODO: Support multiple publishers
+            }
+        }
+        return 0;
+    }
+
+    ClientManager::FetchReply ClientManager::FetchReceived(std::uint64_t connection_handle,
+                                                           uint64_t request_id,
+                                                           const quicr::FullTrackName& track_full_name,
+                                                           uint8_t priority,
+                                                           std::optional<quicr::messages::GroupOrder> group_order,
+                                                           quicr::messages::Location start,
+                                                           quicr::messages::FetchEndLocation end)
+    {
+        using Reply = FetchReply;
         using Failure = quicr::Unexpected<quicr::Error<quicr::FetchErrorCode>>;
 
         const auto th = quicr::TrackHash(track_full_name);
         const auto resolved_group_order = group_order.value_or(quicr::messages::GroupOrder::kAscending);
 
         const auto largest_location = GetLargestAvailable(track_full_name);
-
-        // Copy the groups while the cache lock is held. The sender thread publishes from that copy, so it
-        // does not read sets that object insertion is still mutating.
-        std::vector<std::set<CacheObject>> cache_entries;
-        {
-            std::lock_guard cache_lock(cache_mutex_);
-            const auto cache_entry_it = cache_.find(th.track_fullname_hash);
-            if (cache_entry_it != cache_.end()) {
-                for (const auto& group : cache_entry_it->second.Get(start.group, end.group)) {
-                    if (group) {
-                        cache_entries.push_back(*group);
-                    }
-                }
-            }
-        }
+        auto cache_entries = CachedGroups(th.track_fullname_hash, start.group, end.group);
 
         // Why the cache cannot answer the fetch, which is the error reported if the publisher cannot either
         std::optional<quicr::FetchErrorCode> cache_miss = std::nullopt;
@@ -2269,19 +2338,20 @@ namespace laps {
                                                                { .group = end.group, .object = end.object },
                                                                resolved_group_order);
 
-                // Find the publisher connection handle to send the fetch request
-                // TODO: Add peering support
-                std::uint64_t pub_connection_handle = 0;
-                {
-                    std::lock_guard _(state_.state_mutex);
-
-                    const auto it = state_.pub_subscribes.lower_bound({ th.track_fullname_hash, 0 });
-                    if (it != state_.pub_subscribes.end() && it->first.first == th.track_fullname_hash) {
-                        pub_connection_handle = it->first.second; // TODO: Support multiple publishers
-                    }
-                }
+                const auto pub_connection_handle = LocalPublisherConnection(th.track_fullname_hash);
 
                 if (pub_connection_handle == 0) {
+                    if (FetchFromPeer(connection_handle,
+                                      request_id,
+                                      track_full_name,
+                                      priority,
+                                      resolved_group_order,
+                                      start,
+                                      end,
+                                      pub_fetch_h,
+                                      complete)) {
+                        return;
+                    }
                     UnbindFetchTrack(connection_handle, pub_fetch_h);
                     complete(Failure(*cache_miss, "Cannot process fetch"));
                     return;
@@ -2353,52 +2423,22 @@ namespace laps {
         std::thread retrieve_cache_thread([=, cache_entries = std::move(cache_entries), this] {
             defer(UnbindFetchTrack(connection_handle, pub_fetch_h));
 
-            const auto publish_group = [&](const std::set<CacheObject>& group) {
-                for (const auto& object : group) {
-                    if (stop_fetch_[{ connection_handle, request_id }]) {
-                        stop_fetch_.erase({ connection_handle, request_id });
-                        return false;
-                    }
-
-                    // Start at start object id
-                    if (start.group == object.headers.group_id && start.object > object.headers.object_id) {
-                        continue;
-                    }
-
-                    // Skip past end object, unless end object is zero
-                    if (end.object.has_value() && object.headers.group_id == end.group &&
-                        object.headers.object_id > *end.object) {
-                        continue;
-                    }
-
-                    SPDLOG_LOGGER_TRACE(
-                      LOGGER, "Fetching group: {} object: {}", object.headers.group_id, object.headers.object_id);
-
-                    try {
-                        pub_fetch_h->PublishObject(object.headers, object.data);
-                    } catch (const std::exception& e) {
-                        SPDLOG_LOGGER_ERROR(LOGGER, "Caught exception sending fetch object: {}", e.what());
-                    }
+            ForEachFetchObject(cache_entries, start, end, resolved_group_order, [&](const CacheObject& object) {
+                if (stop_fetch_[{ connection_handle, request_id }]) {
+                    stop_fetch_.erase({ connection_handle, request_id });
+                    return false;
                 }
 
+                SPDLOG_LOGGER_TRACE(
+                  LOGGER, "Fetching group: {} object: {}", object.headers.group_id, object.headers.object_id);
+
+                try {
+                    pub_fetch_h->PublishObject(object.headers, object.data);
+                } catch (const std::exception& e) {
+                    SPDLOG_LOGGER_ERROR(LOGGER, "Caught exception sending fetch object: {}", e.what());
+                }
                 return true;
-            };
-
-            // Fetch objects are delta encoded against the previously sent object, so groups have to be
-            // sent in the requested group order. Object IDs remain ascending within a group.
-            if (resolved_group_order == quicr::messages::GroupOrder::kDescending) {
-                for (auto entry_it = cache_entries.rbegin(); entry_it != cache_entries.rend(); ++entry_it) {
-                    if (!publish_group(*entry_it)) {
-                        return;
-                    }
-                }
-            } else {
-                for (const auto& entry : cache_entries) {
-                    if (!publish_group(entry)) {
-                        return;
-                    }
-                }
-            }
+            });
         });
 
         retrieve_cache_thread.detach();
@@ -2463,6 +2503,127 @@ namespace laps {
 
         if (stop_fetch_.count({ connection_handle, request_id }) == 0)
             stop_fetch_[{ connection_handle, request_id }] = true;
+
+        std::optional<std::pair<std::uint64_t, std::uint64_t>> peer_fetch;
+        {
+            std::lock_guard _(peer_fetches_mutex_);
+            if (const auto it = peer_fetches_.find({ connection_handle, request_id }); it != peer_fetches_.end()) {
+                peer_fetch = it->second;
+            }
+        }
+        if (peer_fetch.has_value()) {
+            peer_fetch_.CancelFetch(peer_fetch->first, peer_fetch->second);
+        }
+    }
+
+    bool ClientManager::FetchFromPeer(std::uint64_t connection_handle,
+                                      std::uint64_t request_id,
+                                      const quicr::FullTrackName& track_full_name,
+                                      std::uint8_t priority,
+                                      quicr::messages::GroupOrder group_order,
+                                      const quicr::messages::Location& start,
+                                      const quicr::messages::FetchEndLocation& end,
+                                      const std::shared_ptr<quicr::PublishFetchHandler>& pub_fetch_h,
+                                      FetchReply::CompletionType& complete)
+    {
+        using Failure = quicr::Unexpected<quicr::Error<quicr::FetchErrorCode>>;
+
+        const auto origins = peer_manager_.OriginNodes(ToPeeringTrack(track_full_name));
+        if (origins.empty()) {
+            return false;
+        }
+
+        const peering::FetchRequest request{ .track_full_name = track_full_name,
+                                             .priority = priority,
+                                             .group_order = group_order,
+                                             .start = start,
+                                             .end = end };
+
+        // Shared by the callbacks of every attempt. Only the attempt that is accepted by the transport runs them.
+        auto completion = std::make_shared<FetchReply::CompletionType>(std::move(complete));
+        const std::pair key{ connection_handle, request_id };
+
+        for (const auto origin : origins) {
+            std::lock_guard _(peer_fetches_mutex_);
+
+            auto peer_fetch_id = std::make_shared<std::uint64_t>(0);
+            peering::FetchCallbacks callbacks{
+                .on_response =
+                  [completion, group_order](const peering::FetchResponse& response) {
+                      if (const auto* accepted = std::get_if<peering::FetchAccepted>(&response)) {
+                          (*completion)(quicr::FetchResponse{ accepted->largest_location, group_order });
+                          return;
+                      }
+
+                      const auto& rejected = std::get<peering::FetchRejected>(response);
+                      auto error_code = quicr::FetchErrorCode::kInternalError;
+                      switch (rejected.error_code) {
+                          case quicr::ErrorCode::kInvalidRange:
+                              error_code = quicr::FetchErrorCode::kInvalidRange;
+                              break;
+                          case quicr::ErrorCode::kDoesNotExist:
+                              error_code = quicr::FetchErrorCode::kNoObjects;
+                              break;
+                          default:
+                              break;
+                      }
+                      (*completion)(Failure(error_code, rejected.reason));
+                  },
+                .on_object =
+                  [pub_fetch_h](const quicr::ObjectHeaders& headers, quicr::BytesSpan payload) {
+                      const auto status = pub_fetch_h->PublishObject(headers, payload);
+                      return status != quicr::PublishTrackHandler::PublishObjectStatus::kFetchClosed &&
+                             status != quicr::PublishTrackHandler::PublishObjectStatus::kInternalError;
+                  },
+                .on_done =
+                  [this, key, origin, peer_fetch_id, pub_fetch_h, connection_handle](bool) {
+                      {
+                          std::lock_guard _(peer_fetches_mutex_);
+                          const auto it = peer_fetches_.find(key);
+                          if (it != peer_fetches_.end() && it->second == std::pair{ origin, *peer_fetch_id }) {
+                              peer_fetches_.erase(it);
+                          }
+                      }
+                      UnbindFetchTrack(connection_handle, pub_fetch_h);
+                  },
+            };
+
+            // peer_fetches_mutex_ is held, so on_done cannot run before the fetch id is recorded.
+            const auto fetch_id = peer_fetch_.Fetch(origin, request, std::move(callbacks));
+            if (!fetch_id.has_value()) {
+                continue;
+            }
+            *peer_fetch_id = *fetch_id;
+            peer_fetches_[key] = { origin, *fetch_id };
+
+            SPDLOG_LOGGER_DEBUG(LOGGER,
+                                "Fetch received conn_id: {} request_id: {}, sent to origin node {} as fetch {}",
+                                connection_handle,
+                                request_id,
+                                moq::fabric::FormatNodeId(origin),
+                                *fetch_id);
+            return true;
+        }
+
+        complete = std::move(*completion);
+        return false;
+    }
+
+    void ClientManager::CancelPeerFetches(std::uint64_t connection_handle)
+    {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> cancelled;
+        {
+            std::lock_guard _(peer_fetches_mutex_);
+            for (auto it = peer_fetches_.lower_bound({ connection_handle, 0 });
+                 it != peer_fetches_.end() && it->first.first == connection_handle;
+                 ++it) {
+                cancelled.push_back(it->second);
+            }
+        }
+
+        for (const auto& [node_id, fetch_id] : cancelled) {
+            peer_fetch_.CancelFetch(node_id, fetch_id);
+        }
     }
 
     bool ClientManager::NotifyPeeringSubscribe(const quicr::FullTrackName& track_full_name,
@@ -2584,6 +2745,10 @@ namespace laps {
                                         std::uint64_t track_hash,
                                         const moq::fabric::SubscribeParams& params)
     {
+        if (name.scope_id != kFabricScope) {
+            return;
+        }
+
         const auto track_full_name = ToQuicrTrack(name);
         const auto th = quicr::TrackHash(track_full_name);
 
@@ -2618,8 +2783,14 @@ namespace laps {
         ProcessSubscribe(0, 0, th, track_full_name, ToQuicrParams(params), std::nullopt);
     }
 
-    void ClientManager::OnPeerUnsubscribe(std::uint64_t track_hash, bool subscribers_remain)
+    void ClientManager::OnPeerUnsubscribe(moq::fabric::ScopeId scope_id,
+                                          std::uint64_t track_hash,
+                                          bool subscribers_remain)
     {
+        if (scope_id != kFabricScope) {
+            return;
+        }
+
         std::lock_guard _(state_.state_mutex);
         const auto quicr_hash = QuicrHashForFabric(track_hash);
 
@@ -2629,10 +2800,15 @@ namespace laps {
         RemoveOrPausePublisherSubscribe(quicr_hash);
     }
 
-    void ClientManager::OnPeerNamespace(const std::vector<std::vector<uint8_t>>& name_space,
+    void ClientManager::OnPeerNamespace(moq::fabric::ScopeId scope_id,
+                                        const std::vector<std::vector<uint8_t>>& name_space,
                                         moq::fabric::Encoding /*encoding*/,
                                         bool withdrawn)
     {
+        if (scope_id != kFabricScope) {
+            return;
+        }
+
         std::lock_guard _(state_.state_mutex);
 
         const auto track_namespace = ToQuicrNamespace(name_space);
@@ -2648,6 +2824,10 @@ namespace laps {
                                     moq::fabric::Encoding /*encoding*/,
                                     bool withdrawn)
     {
+        if (name.scope_id != kFabricScope) {
+            return;
+        }
+
         const auto track_full_name = ToQuicrTrack(name);
         const auto track_hash = quicr::TrackHash(track_full_name).track_fullname_hash;
         {
@@ -2692,7 +2872,7 @@ namespace laps {
         } else {
             if (admin_service_.InterestedIn(track_full_name)) {
                 ForgetPeeringSubscribe(track_hash);
-                peer_manager_.Unsubscribe(FabricTrackHash(track_full_name));
+                peer_manager_.Unsubscribe(kFabricScope, FabricTrackHash(track_full_name));
                 admin_service_.ReleaseRequest(track_full_name);
                 RemoveLocalPublish(track_full_name, false, true);
                 return;
@@ -2704,21 +2884,180 @@ namespace laps {
         }
     }
 
-    void ClientManager::OnPeerData(std::uint64_t session_id,
+    void ClientManager::OnPeerData(moq::fabric::ScopeId scope_id,
                                    std::uint64_t track_hash,
                                    bool is_new_stream,
                                    std::optional<uint64_t> stream_id,
                                    std::shared_ptr<const std::vector<uint8_t>> data)
     {
-        PeerDataReceived(session_id, track_hash, is_new_stream, stream_id, std::move(data));
+        if (scope_id != kFabricScope) {
+            return;
+        }
+
+        PeerDataReceived(track_hash, is_new_stream, stream_id, std::move(data));
     }
 
-    void ClientManager::OnPeerStreamClosed(std::uint64_t session_id,
+    void ClientManager::OnPeerStreamClosed(moq::fabric::ScopeId scope_id,
                                            std::uint64_t track_hash,
                                            std::uint64_t stream_id,
                                            bool reset)
     {
-        PeerStreamClosed(session_id, track_hash, stream_id, reset);
+        if (scope_id != kFabricScope) {
+            return;
+        }
+
+        PeerStreamClosed(track_hash, stream_id, reset);
+    }
+
+    void ClientManager::OnPeerChannelData(std::uint64_t source_node_id,
+                                          std::uint64_t channel_id,
+                                          moq::fabric::DataType type,
+                                          bool is_new_channel,
+                                          std::shared_ptr<const std::vector<uint8_t>> data)
+    {
+        peer_fetch_.OnChannelData(source_node_id, channel_id, type, is_new_channel, std::move(data));
+    }
+
+    void ClientManager::OnPeerChannelClosed(std::uint64_t node_id, std::uint64_t channel_id, bool reset)
+    {
+        peer_fetch_.OnChannelClosed(node_id, channel_id, reset);
+    }
+
+    void ClientManager::PeerFetchReceived(std::shared_ptr<peering::FetchResponder> responder)
+    {
+        // Answering can wait on the publisher, which must not hold up the fabric thread.
+        std::thread([weak_self = weak_from_this(), responder = std::move(responder)] {
+            if (const auto self = weak_self.lock()) {
+                self->AnswerPeerFetch(responder);
+            }
+        }).detach();
+    }
+
+    void ClientManager::AnswerPeerFetch(const std::shared_ptr<peering::FetchResponder>& responder)
+    {
+        const auto& request = responder->Request();
+        const auto th = quicr::TrackHash(request.track_full_name);
+        const auto largest_location = GetLargestAvailable(request.track_full_name);
+        const bool valid_range = request.start.group <= request.end.group;
+
+        SPDLOG_LOGGER_DEBUG(LOGGER,
+                            "Peer fetch from node {} for {} start {}:{} end group {} largest group {}",
+                            moq::fabric::FormatNodeId(responder->RequesterNodeId()),
+                            request.track_full_name.NamespaceStr(),
+                            request.start.group,
+                            request.start.object,
+                            request.end.group,
+                            largest_location.has_value() ? largest_location->group : 0);
+
+        if (largest_location.has_value() && valid_range && largest_location->group >= request.start.group) {
+            const auto groups = CachedGroups(th.track_fullname_hash, request.start.group, request.end.group);
+            if (!groups.empty()) {
+                if (!responder->Accept(
+                      { .largest_location = *largest_location, .publisher_group_order = request.group_order })) {
+                    return;
+                }
+                ForEachFetchObject(groups, request.start, request.end, request.group_order, [&](const CacheObject& object) {
+                    return responder->PublishObject(object.headers, object.data);
+                });
+                responder->Finish();
+                return;
+            }
+        }
+
+        const auto pub_connection_handle = LocalPublisherConnection(th.track_fullname_hash);
+        if (pub_connection_handle == 0) {
+            if (!valid_range || (largest_location.has_value() && largest_location->group < request.start.group)) {
+                responder->Reject(quicr::ErrorCode::kInvalidRange, "Invalid fetch range");
+            } else {
+                responder->Reject(quicr::ErrorCode::kDoesNotExist, "No objects for fetch");
+            }
+            return;
+        }
+
+        /*
+         * Objects can arrive from the publisher before its FETCH_OK. They are held until this relay has
+         * accepted the peer fetch, which opens the channel they are sent on.
+         */
+        struct Pending
+        {
+            std::mutex mutex;
+            bool accepted{ false };
+            std::vector<std::pair<quicr::ObjectHeaders, quicr::Bytes>> objects;
+        };
+        auto pending = std::make_shared<Pending>();
+        auto cancelled = std::make_shared<std::atomic_bool>(false);
+
+        const auto track_handler = FetchTrackHandler::Create(
+          [weak_responder = std::weak_ptr(responder), pending](const quicr::ObjectHeaders& headers,
+                                                               quicr::BytesSpan data) {
+              std::lock_guard lock(pending->mutex);
+              if (!pending->accepted) {
+                  pending->objects.emplace_back(headers, quicr::Bytes(data.begin(), data.end()));
+                  return;
+              }
+              if (const auto responder = weak_responder.lock()) {
+                  responder->PublishObject(headers, data);
+              }
+          },
+          request.track_full_name,
+          request.priority,
+          request.start,
+          request.end,
+          request.group_order);
+
+        responder->OnCancel([cancelled] { *cancelled = true; });
+
+        SPDLOG_LOGGER_DEBUG(LOGGER,
+                            "Peer fetch from node {}, sending to publisher conn_id: {}",
+                            moq::fabric::FormatNodeId(responder->RequesterNodeId()),
+                            pub_connection_handle);
+        FetchTrack(pub_connection_handle, track_handler);
+        defer(CancelFetchTrack(pub_connection_handle, track_handler));
+
+        const auto status = [&] { return track_handler->GetStatus(); };
+        for (std::uint32_t to = 0; to < kFetchUpstreamMaxWaitMs && !*cancelled; to += 5) {
+            if (status() != quicr::FetchTrackHandler::Status::kPendingResponse &&
+                status() != quicr::FetchTrackHandler::Status::kNotSubscribed) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+
+        if (*cancelled) {
+            return;
+        }
+
+        const auto upstream_largest = track_handler->GetLatestLocation();
+        if ((status() != quicr::FetchTrackHandler::Status::kOk &&
+             status() != quicr::FetchTrackHandler::Status::kDoneByFin) ||
+            !upstream_largest.has_value()) {
+            responder->Reject(status() == quicr::FetchTrackHandler::Status::kError ? quicr::ErrorCode::kDoesNotExist
+                                                                                   : quicr::ErrorCode::kInternalError,
+                              "Publisher did not answer the fetch");
+            return;
+        }
+
+        {
+            std::lock_guard lock(pending->mutex);
+            if (!responder->Accept(
+                  { .largest_location = *upstream_largest, .publisher_group_order = request.group_order })) {
+                return;
+            }
+            for (const auto& [headers, data] : pending->objects) {
+                responder->PublishObject(headers, data);
+            }
+            pending->objects.clear();
+            pending->accepted = true;
+        }
+
+        while (status() == quicr::FetchTrackHandler::Status::kOk && !*cancelled) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+
+        // A publisher fetch that did not end with FIN is reset when the last responder reference drops.
+        if (status() == quicr::FetchTrackHandler::Status::kDoneByFin) {
+            responder->Finish();
+        }
     }
 
     void ClientManager::ProcessSubscribe(std::uint64_t connection_handle,
@@ -2962,8 +3301,7 @@ namespace laps {
         return true;
     }
 
-    void ClientManager::PeerDataReceived(std::uint64_t session_id,
-                                         std::uint64_t track_full_name_hash,
+    void ClientManager::PeerDataReceived(std::uint64_t track_full_name_hash,
                                          bool is_new_stream,
                                          std::optional<uint64_t> stream_id,
                                          std::shared_ptr<const std::vector<uint8_t>> data)
@@ -2980,16 +3318,13 @@ namespace laps {
         }
 
         if (stream_id.has_value()) {
-            handler->PeerStreamDataReceived(session_id, *stream_id, std::move(data), is_new_stream);
+            handler->PeerStreamDataReceived(*stream_id, std::move(data), is_new_stream);
         } else {
             handler->DgramDataRecv(std::move(data));
         }
     }
 
-    void ClientManager::PeerStreamClosed(std::uint64_t session_id,
-                                         std::uint64_t track_full_name_hash,
-                                         uint64_t stream_id,
-                                         bool reset)
+    void ClientManager::PeerStreamClosed(std::uint64_t track_full_name_hash, uint64_t stream_id, bool reset)
     {
         std::shared_ptr<SubscribeTrackHandler> handler;
         {
@@ -3002,7 +3337,7 @@ namespace laps {
             handler = it->second;
         }
 
-        handler->PeerStreamClosedReceived(session_id, stream_id, reset);
+        handler->PeerStreamClosedReceived(stream_id, reset);
     }
 
     void ClientManager::RememberFabricTrack(const quicr::FullTrackName& track)

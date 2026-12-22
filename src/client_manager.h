@@ -2,6 +2,7 @@
 
 #include "admin_service.h"
 #include "metrics_publisher.h"
+#include "peer_fetch.h"
 #include "state.h"
 
 #include "track_ranking.h"
@@ -9,7 +10,6 @@
 #include <quicr/containers/cache.h>
 #include <quicr/messages/object.h>
 #include <quicr/session.h>
-#include <quicr/session_callbacks.h>
 #include <quicr/session_manager.h>
 #include <quicr/utilities/bytes.h>
 
@@ -246,18 +246,14 @@ namespace laps {
                                 const quicr::ObjectHeaders& object_headers,
                                 quicr::BytesSpan data);
 
-        void PeerDataReceived(std::uint64_t session_id,
-                              std::uint64_t track_full_name_hash,
+        void PeerDataReceived(std::uint64_t track_full_name_hash,
                               bool is_new_stream,
                               std::optional<uint64_t> stream_id,
                               std::shared_ptr<const std::vector<uint8_t>> data);
 
         void PeerUnsubscribeTrack(std::uint64_t track_full_name_hash);
 
-        void PeerStreamClosed(std::uint64_t session_id,
-                              std::uint64_t track_full_name_hash,
-                              uint64_t stream_id,
-                              bool reset);
+        void PeerStreamClosed(std::uint64_t track_full_name_hash, uint64_t stream_id, bool reset);
 
         bool DampenOrUpdateTrackSubscription(std::shared_ptr<SubscribeTrackHandler> sub_to_pub_track_handler,
                                              bool new_group_request);
@@ -292,25 +288,34 @@ namespace laps {
                              std::uint64_t track_hash,
                              const moq::fabric::SubscribeParams& params) override;
 
-        void OnPeerUnsubscribe(std::uint64_t track_hash, bool subscribers_remain) override;
+        void OnPeerUnsubscribe(moq::fabric::ScopeId scope_id, std::uint64_t track_hash, bool subscribers_remain) override;
 
-        void OnPeerNamespace(const std::vector<std::vector<uint8_t>>& name_space,
+        void OnPeerNamespace(moq::fabric::ScopeId scope_id,
+                             const std::vector<std::vector<uint8_t>>& name_space,
                              moq::fabric::Encoding encoding,
                              bool withdrawn) override;
 
         void OnPeerTrack(const moq::fabric::TrackName& name, moq::fabric::Encoding encoding, bool withdrawn)
           override;
 
-        void OnPeerData(std::uint64_t session_id,
+        void OnPeerData(moq::fabric::ScopeId scope_id,
                         std::uint64_t track_hash,
                         bool is_new_stream,
                         std::optional<std::uint64_t> stream_id,
                         std::shared_ptr<const std::vector<uint8_t>> data) override;
 
-        void OnPeerStreamClosed(std::uint64_t session_id,
+        void OnPeerStreamClosed(moq::fabric::ScopeId scope_id,
                                 std::uint64_t track_hash,
                                 std::uint64_t stream_id,
                                 bool reset) override;
+
+        void OnPeerChannelData(std::uint64_t source_node_id,
+                               std::uint64_t channel_id,
+                               moq::fabric::DataType type,
+                               bool is_new_channel,
+                               std::shared_ptr<const std::vector<uint8_t>> data) override;
+
+        void OnPeerChannelClosed(std::uint64_t node_id, std::uint64_t channel_id, bool reset) override;
 
       private:
         /// Record both hashes for one track. Caller holds state_.state_mutex.
@@ -476,19 +481,70 @@ namespace laps {
          */
         void ReleaseTrackedHandlers();
 
-        quicr::Reply<const quicr::FetchResponse, quicr::FetchErrorCode> FetchReceived(
-          std::uint64_t connection_handle,
-          uint64_t request_id,
-          const quicr::FullTrackName& track_full_name,
-          uint8_t priority,
-          std::optional<quicr::messages::GroupOrder> group_order,
-          quicr::messages::Location start,
-          quicr::messages::FetchEndLocation end);
+        using FetchReply = quicr::Reply<const quicr::FetchResponse, quicr::FetchErrorCode>;
+
+        FetchReply FetchReceived(std::uint64_t connection_handle,
+                                 uint64_t request_id,
+                                 const quicr::FullTrackName& track_full_name,
+                                 uint8_t priority,
+                                 std::optional<quicr::messages::GroupOrder> group_order,
+                                 quicr::messages::Location start,
+                                 quicr::messages::FetchEndLocation end);
+
+        /// Copies of the cached groups from start_group through end_group, in ascending group order.
+        std::vector<std::set<CacheObject>> CachedGroups(std::uint64_t track_fullname_hash,
+                                                        std::uint64_t start_group,
+                                                        std::uint64_t end_group);
+
+        /**
+         * @brief Pass each cached object inside the fetch range to `publish`, in fetch order
+         *
+         * @return False when `publish` returned false and stopped the walk
+         */
+        static bool ForEachFetchObject(const std::vector<std::set<CacheObject>>& groups,
+                                       const quicr::messages::Location& start,
+                                       const quicr::messages::FetchEndLocation& end,
+                                       quicr::messages::GroupOrder group_order,
+                                       const std::function<bool(const CacheObject&)>& publish);
+
+        /// Connection of a QUIC publisher for the track, or zero when only peering or nobody has it.
+        std::uint64_t LocalPublisherConnection(std::uint64_t track_fullname_hash);
+
+        /**
+         * @brief Send the fetch to the relay that originates the track
+         *
+         * @details The reply completes once the origin answers. Objects go out through `pub_fetch_h`.
+         * @return False, without completing, when no origin relay can be reached.
+         */
+        bool FetchFromPeer(std::uint64_t connection_handle,
+                           std::uint64_t request_id,
+                           const quicr::FullTrackName& track_full_name,
+                           std::uint8_t priority,
+                           quicr::messages::GroupOrder group_order,
+                           const quicr::messages::Location& start,
+                           const quicr::messages::FetchEndLocation& end,
+                           const std::shared_ptr<quicr::PublishFetchHandler>& pub_fetch_h,
+                           FetchReply::CompletionType& complete);
+
+        /// A peer relay sent a fetch for a track this relay originates. Runs on a fabric thread.
+        void PeerFetchReceived(std::shared_ptr<peering::FetchResponder> responder);
+
+        /// Answer a peer fetch from the cache or the local publisher. Blocks until the fetch is done.
+        void AnswerPeerFetch(const std::shared_ptr<peering::FetchResponder>& responder);
+
+        /// Abandon the fetches sent to peer relays for a client connection that is gone.
+        void CancelPeerFetches(std::uint64_t connection_handle);
 
         State& state_;
         const Config& config_;
         const quicr::ServerConfig server_config_;
         moq::fabric::PeerManager& peer_manager_;
+        peering::FabricNodeChannels peer_channels_;
+        peering::PeerFetchTransport peer_fetch_;
+
+        /// Fetches sent to peer relays: client connection and request id to origin node and fetch id
+        std::mutex peer_fetches_mutex_;
+        std::map<std::pair<std::uint64_t, std::uint64_t>, std::pair<std::uint64_t, std::uint64_t>> peer_fetches_;
         std::shared_ptr<quicr::Clock> tick_service_;
         MetricsPublisher metrics_publisher_;
         AdminService admin_service_;

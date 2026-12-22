@@ -122,7 +122,7 @@ namespace laps {
         // Notify peering manager
         if (GetTrackAlias().has_value()) {
             server_.peer_manager_.EndSubgroup(
-              FabricTrackHash(GetFullTrackName()), group_id, subgroup_id, !completed);
+              kFabricScope, FabricTrackHash(GetFullTrackName()), group_id, subgroup_id, !completed);
         }
     }
 

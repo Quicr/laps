@@ -14,6 +14,20 @@ set_target_properties(laps_admin_codec
         CXX_STANDARD_REQUIRED YES
         CXX_EXTENSIONS ON)
 
+add_library(laps_peer_fetch STATIC peer_control.cc peer_fetch.cc)
+target_link_libraries(laps_peer_fetch PUBLIC quicr moq::fabric spdlog::spdlog)
+target_include_directories(laps_peer_fetch PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(laps_peer_fetch
+        PRIVATE
+        $<$<OR:$<CXX_COMPILER_ID:Clang>,$<CXX_COMPILER_ID:AppleClang>,$<CXX_COMPILER_ID:GNU>>: -Wpedantic -Wextra -Wall>
+        $<$<CXX_COMPILER_ID:MSVC>: >)
+set_target_properties(laps_peer_fetch
+        PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED YES
+        CXX_EXTENSIONS ON)
+target_compile_definitions(laps_peer_fetch PRIVATE SPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_DEBUG)
+
 add_executable(lapsRelay
         main.cc
         config.cc
@@ -26,7 +40,7 @@ add_executable(lapsRelay
         subscribe_tracks_fanout.cc
 )
 
-target_link_libraries(lapsRelay PRIVATE quicr moq::fabric spdlog::spdlog laps_admin_codec)
+target_link_libraries(lapsRelay PRIVATE quicr moq::fabric spdlog::spdlog laps_admin_codec laps_peer_fetch)
 target_include_directories(lapsRelay PRIVATE
         ${PROJECT_SOURCE_DIR}/dependencies/oss)
 
