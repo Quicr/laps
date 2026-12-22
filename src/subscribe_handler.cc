@@ -86,7 +86,8 @@ namespace laps {
                                               std::uint64_t request_id,
                                               uint8_t priority,
                                               std::chrono::milliseconds delivery_timeout,
-                                              quicr::messages::Location start_location)
+                                              quicr::messages::Location start_location,
+                                              std::optional<std::uint64_t> end_group)
     {
         // TODO: Consider allowing add Subscriber to trigger NGR for peering when conn_handle == 0
         if (subscribers_.contains(conn_handle)) {
@@ -111,6 +112,7 @@ namespace laps {
               start_location,
               server_,
               conn_handle);
+            pub_track_h->end_group_ = end_group;
 
             // Create a subscribe track that will be used by the relay to send to subscriber for matching objects
             if (!server_.BindPublisherTrack(conn_handle, request_id, pub_track_h, false)) {
@@ -415,9 +417,7 @@ namespace laps {
                 pub_handler->SetDefaultTrackMode(is_datagram_ ? quicr::TrackMode::kDatagram
                                                               : quicr::TrackMode::kStream);
 
-                if (object_headers.group_id > pub_handler->start_location_.group ||
-                    (object_headers.group_id == pub_handler->start_location_.group &&
-                     object_headers.object_id >= pub_handler->start_location_.object)) {
+                if (pub_handler->InFilter({ object_headers.group_id, object_headers.object_id })) {
                     pub_handler->PublishRelayedObject(object_headers, data, stream_mode, end_of_group);
                 }
             }

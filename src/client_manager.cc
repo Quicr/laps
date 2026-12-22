@@ -20,6 +20,36 @@
 #include <unordered_set>
 
 namespace laps {
+    namespace {
+        /**
+         * @brief Start location of a subscribe
+         *
+         * @details Only the absolute filters name a start location. The other filters start at the live edge,
+         *      which forwarding new objects already gives.
+         */
+        quicr::messages::Location SubscribeStartLocation(const quicr::SubscribeAttributes& attrs)
+        {
+            const auto* filter = std::get_if<quicr::messages::SubscriptionFilter>(&attrs.filter);
+            if (filter && (filter->type == quicr::messages::SubscriptionFilterType::kAbsoluteStart ||
+                           filter->type == quicr::messages::SubscriptionFilterType::kAbsoluteRange)) {
+                return filter->start_location;
+            }
+            return attrs.start_location;
+        }
+
+        /**
+         * @brief Last group of an absolute-range subscribe, or nullopt for an open-ended one
+         */
+        std::optional<std::uint64_t> SubscribeEndGroup(const quicr::SubscribeAttributes& attrs)
+        {
+            const auto* filter = std::get_if<quicr::messages::SubscriptionFilter>(&attrs.filter);
+            if (!filter || filter->type != quicr::messages::SubscriptionFilterType::kAbsoluteRange) {
+                return std::nullopt;
+            }
+            return filter->start_location.group + filter->end_group_delta;
+        }
+    }
+
     ClientManager::ClientManager(State& state,
                                  const Config& config,
                                  const quicr::ServerConfig& cfg,
@@ -659,7 +689,8 @@ namespace laps {
                                                          sub_info.request_id,
                                                          sub_info.priority,
                                                          sub_info.delivery_timeout,
-                                                         sub_info.start_location);
+                                                         sub_info.start_location,
+                                                         sub_info.end_group);
                     }
 
                     SubscribeTrack(connection_handle, sub_track_handler);
@@ -1499,7 +1530,8 @@ namespace laps {
               0,
               sub_track_handler->GetSubscriberPriority(),
               std::chrono::milliseconds(publish_attributes.delivery_timeout.value_or(config_.object_ttl_)),
-              publish_attributes.largest_object.value_or(quicr::messages::Location{ 0, 0 }));
+              publish_attributes.largest_object.value_or(quicr::messages::Location{ 0, 0 }),
+              std::nullopt);
         }
 
         for (auto it = state_.subscribes.lower_bound({ th.track_fullname_hash, 0 }); it != state_.subscribes.end();
@@ -1510,7 +1542,8 @@ namespace laps {
                                                  it->second.request_id,
                                                  it->second.priority,
                                                  std::chrono::milliseconds(it->second.object_ttl),
-                                                 it->second.start_location);
+                                                 it->second.start_location,
+                                                 it->second.end_group);
             }
         }
 
@@ -3157,7 +3190,8 @@ namespace laps {
 
         RememberFabricTrack(track_full_name);
 
-        auto start_location = attrs.start_location;
+        const auto start_location = SubscribeStartLocation(attrs);
+        const auto end_group = SubscribeEndGroup(attrs);
         bool sub_from_peer{ false };
 
         if (largest.has_value()) {
@@ -3180,7 +3214,7 @@ namespace laps {
         else {
             SPDLOG_LOGGER_INFO(LOGGER,
                                "Processing subscribe connection handle: {} request_id: {} track alias: {} priority: "
-                               "{} ns: {} name: {} new_group_request: {} start group: {} object: {}",
+                               "{} ns: {} name: {} new_group_request: {} start group: {} object: {} end group: {}",
                                connection_handle,
                                request_id,
                                th.track_fullname_hash,
@@ -3190,7 +3224,8 @@ namespace laps {
                                attrs.new_group_request_id ? std::to_string(*attrs.new_group_request_id)
                                                           : std::string("none"),
                                start_location.group,
-                               start_location.object);
+                               start_location.object,
+                               end_group ? std::to_string(*end_group) : std::string("none"));
 
             state_.conn_state_metrics[connection_handle].subscribed_tracks++;
 
@@ -3201,7 +3236,8 @@ namespace laps {
                                     th.track_fullname_hash,
                                     attrs.priority,
                                     attrs.delivery_timeout,
-                                    attrs.start_location });
+                                    start_location,
+                                    end_group });
             state_.subscribe_alias_req_id[{ connection_handle, request_id }] = th.track_fullname_hash;
 
             auto [sub_it, _] = state_.subscribes.try_emplace(
@@ -3212,7 +3248,8 @@ namespace laps {
                                                   attrs.priority,
                                                   static_cast<uint32_t>(attrs.delivery_timeout.count()),
                                                   attrs.group_order,
-                                                  {} });
+                                                  start_location,
+                                                  end_group });
 
             NotifyPeeringSubscribe(track_full_name, attrs);
         }
@@ -3232,7 +3269,7 @@ namespace laps {
             }
 
             it->second->AddSubscriber(
-              connection_handle, request_id, attrs.priority, attrs.delivery_timeout, attrs.start_location);
+              connection_handle, request_id, attrs.priority, attrs.delivery_timeout, start_location, end_group);
 
             DampenOrUpdateTrackSubscription(it->second, attrs.new_group_request_id.has_value() || sub_from_peer);
         }
@@ -3274,7 +3311,7 @@ namespace laps {
                 SubscribeTrack(key.second, sub_track_h);
 
                 sub_track_h->AddSubscriber(
-                  connection_handle, request_id, attrs.priority, attrs.delivery_timeout, attrs.start_location);
+                  connection_handle, request_id, attrs.priority, attrs.delivery_timeout, start_location, end_group);
 
                 state_.pub_subscribes_by_req_id[{ sub_track_h->GetRequestId().value(), key.second }] = sub_track_h;
                 state_.pub_subscribes[{ th.track_fullname_hash, key.second }] = sub_track_h;
@@ -3289,7 +3326,8 @@ namespace laps {
 
         if (matched_peered_namespace && !have_local_publisher &&
             !state_.pub_subscribes.contains({ th.track_fullname_hash, 0 })) {
-            EnsurePeerReceiveHandler(track_full_name, th, connection_handle, request_id, attrs);
+            EnsurePeerReceiveHandler(
+              track_full_name, th, connection_handle, request_id, attrs, start_location, end_group);
         }
     }
 
@@ -3297,13 +3335,15 @@ namespace laps {
                                                  const quicr::TrackHash& th,
                                                  std::uint64_t connection_handle,
                                                  std::uint64_t request_id,
-                                                 const quicr::SubscribeAttributes& attrs)
+                                                 const quicr::SubscribeAttributes& attrs,
+                                                 quicr::messages::Location start_location,
+                                                 std::optional<std::uint64_t> end_group)
     {
         auto peer_it = state_.pub_subscribes.find({ th.track_fullname_hash, 0 });
         if (peer_it != state_.pub_subscribes.end()) {
             if (peer_it->second) {
                 peer_it->second->AddSubscriber(
-                  connection_handle, request_id, attrs.priority, attrs.delivery_timeout, attrs.start_location);
+                  connection_handle, request_id, attrs.priority, attrs.delivery_timeout, start_location, end_group);
             }
             return;
         }
@@ -3324,7 +3364,7 @@ namespace laps {
         }
 
         sub_track_h->AddSubscriber(
-          connection_handle, request_id, attrs.priority, attrs.delivery_timeout, attrs.start_location);
+          connection_handle, request_id, attrs.priority, attrs.delivery_timeout, start_location, end_group);
         state_.pub_subscribes[{ th.track_fullname_hash, 0 }] = sub_track_h;
     }
 
@@ -3344,14 +3384,15 @@ namespace laps {
                 quicr::SubscribeAttributes attrs;
                 attrs.priority = sub_info.priority;
                 attrs.delivery_timeout = sub_info.delivery_timeout;
-                attrs.start_location = sub_info.start_location;
                 attrs.group_order = sub_it->second.group_order;
 
                 EnsurePeerReceiveHandler(sub_it->second.track_full_name,
                                          quicr::TrackHash(sub_it->second.track_full_name),
                                          sub_info.connection_handle,
                                          sub_info.request_id,
-                                         attrs);
+                                         attrs,
+                                         sub_info.start_location,
+                                         sub_info.end_group);
             }
         }
     }

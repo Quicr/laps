@@ -87,12 +87,14 @@ namespace laps {
          * @param priority              Subscriber priority
          * @param delivery_timeout      Subscriber delivery timeout
          * @param start_location        Subscriber requested start location
+         * @param end_group             Last group to deliver, or nullopt for an open-ended subscription
          */
         void AddSubscriber(std::uint64_t conn_handle,
                            std::uint64_t request_id,
                            uint8_t priority,
                            std::chrono::milliseconds delivery_timeout,
-                           quicr::messages::Location start_location);
+                           quicr::messages::Location start_location,
+                           std::optional<std::uint64_t> end_group);
 
         /**
          * @brief Remove subscriber from publish fanout
