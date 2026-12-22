@@ -9,7 +9,6 @@
 #include <quicr/handlers/subscribe_track_handler.h>
 #include <quicr/messages/object.h>
 #include <quicr/session.h>
-#include <quicr/session_callbacks.h>
 #include <quicr/session_manager.h>
 
 #include <spdlog/sinks/stdout_color_sinks.h>

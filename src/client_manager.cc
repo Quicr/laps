@@ -1458,10 +1458,6 @@ namespace laps {
             sub_track_handler->SetFromPeer();
         }
 
-        if (publish_attributes.dynamic_groups) {
-            sub_track_handler->SupportNewGroupRequest(true);
-        }
-
         if (session) {
             sub_track_handler->SetDeliveryTimeout(std::chrono::milliseconds(config_.object_ttl_));
             session->BindSubscriberTrack({ connection_handle, request_id }, publish_attributes, sub_track_handler);
