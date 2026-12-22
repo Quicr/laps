@@ -218,6 +218,15 @@ namespace laps {
                                  std::shared_ptr<const std::vector<uint8_t>> data,
                                  bool forward_to_peers = true);
 
+        /**
+         * @brief Forward the rest of a subgroup to subscribers whose stream the last object opened
+         *
+         * @details Raw subgroup bytes go only to subscribers that already sent a first object. A subscriber
+         *      whose filter starts after the subgroup's first object opens its stream later, and needs the
+         *      bytes that follow that object in the same chunk.
+         */
+        void ForwardToOpenedSubscribers(std::uint64_t group_id, std::uint64_t subgroup_id, quicr::BytesSpan remaining);
+
         void UpdateTrackedProperties(std::optional<quicr::Extensions> extensions,
                                      std::optional<quicr::Extensions> immutable_extensions);
 
@@ -255,6 +264,9 @@ namespace laps {
          * @
          */
         std::map<std::uint64_t, std::shared_ptr<PublishTrackHandler>> subscribers_;
+
+        /// Subscribers whose stream the object in ObjectReceived opened
+        std::vector<std::uint64_t> opened_subscribers_;
 
         /**
          * @brief Track fan-outs by subscribed prefix hash and downstream connection handle.

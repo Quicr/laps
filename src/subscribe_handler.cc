@@ -349,6 +349,8 @@ namespace laps {
                                              std::optional<quicr::messages::StreamHeaderProperties> stream_mode,
                                              bool end_of_group)
     {
+        opened_subscribers_.clear();
+
         // Admin requests are consumed here, including a copy that arrived through peering.
         if (server_.DispatchAdminObject(GetFullTrackName(), data)) {
             return;
@@ -419,6 +421,9 @@ namespace laps {
 
                 if (pub_handler->InFilter({ object_headers.group_id, object_headers.object_id })) {
                     pub_handler->PublishRelayedObject(object_headers, data, stream_mode, end_of_group);
+                    if (!is_datagram_) {
+                        opened_subscribers_.push_back(conn_handle);
+                    }
                 }
             }
         } catch (const std::exception& e) {
@@ -598,6 +603,8 @@ namespace laps {
                       std::make_shared<std::vector<uint8_t>>(remaining_data.begin(), remaining_data.end()),
                       false);
                 }
+            } else {
+                ForwardToOpenedSubscribers(group_id, subgroup_id, subgroup.buffer.Data());
             }
         }
     }
@@ -865,6 +872,24 @@ namespace laps {
                       std::make_shared<std::vector<uint8_t>>(remaining_data.begin(), remaining_data.end()),
                       !is_from_peer);
                 }
+            } else {
+                ForwardToOpenedSubscribers(s_hdr.group_id, s_hdr.subgroup_id.value(), stream.buffer.Data());
+            }
+        }
+    }
+
+    void SubscribeTrackHandler::ForwardToOpenedSubscribers(std::uint64_t group_id,
+                                                           std::uint64_t subgroup_id,
+                                                           quicr::BytesSpan remaining)
+    {
+        if (opened_subscribers_.empty() || remaining.empty()) {
+            return;
+        }
+
+        const auto data = std::make_shared<std::vector<uint8_t>>(remaining.begin(), remaining.end());
+        for (const auto conn_handle : opened_subscribers_) {
+            if (const auto it = subscribers_.find(conn_handle); it != subscribers_.end() && it->second) {
+                it->second->ForwardPublishedData(false, group_id, subgroup_id, data);
             }
         }
     }
