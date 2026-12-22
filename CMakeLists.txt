@@ -18,7 +18,7 @@ set (CMAKE_POLICY_VERSION_MINIMUM 3.5)
 ### Define the project name and version
 ###       Version will be added to version output of apps and library
 project(laps
-        VERSION 0.18.59
+        VERSION 0.18.60
         DESCRIPTION "Latency Aware Publish/Subscribe"
         LANGUAGES CXX)
 
@@ -85,7 +85,7 @@ else()
     CPMAddPackage(
         NAME moq-fabric
         GITHUB_REPOSITORY quicr/moq-fabric
-        GIT_TAG v0.3.0
+        GIT_TAG v0.3.1
     )
 endif()
 

@@ -96,7 +96,8 @@ quicr::PublishTrackHandler::PublishObjectStatus
 laps::SubscribeTracksFanout::PublishObject(std::uint64_t track_full_name_hash,
                                            const quicr::ObjectHeaders& object_headers,
                                            quicr::BytesSpan data,
-                                           std::optional<quicr::messages::StreamHeaderProperties> stream_mode)
+                                           std::optional<quicr::messages::StreamHeaderProperties> stream_mode,
+                                           bool end_of_group)
 {
     // TODO: Implement subscribe namespace level per track filters
     //      Process incoming watched extensions to form Top-N
@@ -115,7 +116,7 @@ laps::SubscribeTracksFanout::PublishObject(std::uint64_t track_full_name_hash,
         }
 
         // Not using pipeline forwarding, publish complete object
-        return pub_it->second->PublishObject(object_headers, data, stream_mode);
+        return handler->PublishRelayedObject(object_headers, data, stream_mode, end_of_group);
     }
 
     return quicr::PublishTrackHandler::PublishObjectStatus::kOk;

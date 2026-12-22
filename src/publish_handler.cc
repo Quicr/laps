@@ -5,6 +5,7 @@
 #include "peering_bridge.h"
 
 #include <quicr/handlers/publish_track_handler.h>
+#include <quicr/messages/message_serialisation.h>
 
 namespace laps {
     /**
@@ -126,6 +127,52 @@ namespace laps {
         }
     }
 
+    quicr::PublishTrackHandler::PublishObjectStatus PublishTrackHandler::PublishRelayedObject(
+      const quicr::ObjectHeaders& object_headers,
+      quicr::BytesSpan data,
+      std::optional<quicr::messages::StreamHeaderProperties> stream_mode,
+      bool end_of_group)
+    {
+        // PublishObject writes the handler's publisher priority into the subgroup header or datagram.
+        if (object_headers.priority.has_value()) {
+            SetPublisherPriority(*object_headers.priority);
+        }
+
+        if (object_headers.track_mode != quicr::TrackMode::kDatagram || !GetTrackAlias().has_value()) {
+            return PublishObject(object_headers, data, stream_mode);
+        }
+
+        // PublishObject can neither set the end of group bit nor send a status datagram.
+        quicr::Bytes encoded;
+        if (object_headers.status == quicr::ObjectStatus::kAvailable) {
+            quicr::messages::ObjectDatagram datagram;
+            datagram.track_alias = *GetTrackAlias();
+            datagram.group_id = object_headers.group_id;
+            datagram.object_id = object_headers.object_id;
+            datagram.priority = GetPublisherPriority();
+            datagram.extensions = object_headers.extensions;
+            datagram.immutable_extensions = object_headers.immutable_extensions;
+            datagram.payload.assign(data.begin(), data.end());
+            datagram.end_of_group = end_of_group;
+            encoded << datagram;
+        } else {
+            quicr::messages::ObjectDatagramStatus datagram;
+            datagram.track_alias = *GetTrackAlias();
+            datagram.group_id = object_headers.group_id;
+            datagram.object_id = object_headers.object_id;
+            datagram.publisher_priority = GetPublisherPriority();
+            datagram.extensions = object_headers.extensions;
+            datagram.immutable_extensions = object_headers.immutable_extensions;
+            datagram.status = object_headers.status;
+            encoded << datagram;
+        }
+
+        return ForwardPublishedData(false,
+                                    object_headers.group_id,
+                                    object_headers.subgroup_id,
+                                    std::make_shared<const std::vector<std::uint8_t>>(std::move(encoded)));
+    }
+
     void PublishTrackHandler::RequestOkReceived(const quicr::messages::Parameters& params)
     {
         quicr::PublishTrackHandler::RequestOkReceived(params);
@@ -168,7 +215,10 @@ namespace laps {
                     publish_object_priority_ = priority;
                 }
 
-                server_.NotifyPeeringSubscribe(GetFullTrackName(), attrs);
+                // A peer may publish the same track name from another source, which would duplicate the objects.
+                if (!server_.HasLocalPublisher(GetFullTrackName())) {
+                    server_.NotifyPeeringSubscribe(GetFullTrackName(), attrs);
+                }
                 break;
             }
         }
