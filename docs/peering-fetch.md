@@ -1,91 +1,104 @@
 # Fetch between relays
 
 When a client FETCH cannot be answered from the relay's cache or from a publisher connected to the
-relay, the relay sends the FETCH to the relay that originates the track. The two relays exchange
-MOQT draft-18 control and data messages over moq-fabric node channels.
+relay, the relay sends the FETCH to the relay that originates the track. The two relays run a MOQT
+draft-18 session over moq-fabric node channels, in the channel format moqx uses, so LAPS and moqx relays
+can fetch from each other.
 
 The origin relay is found with `PeerManager::OriginNodes()`: the nodes announcing the track, or else
 the nodes announcing the longest namespace that covers it. The requesting relay tries them in order
 until one is reachable.
 
-## Channels
+## Sessions
 
-A node channel is one unidirectional stream to one node, routed across the fabric.
+A relay opens one MOQT session to each node it fetches from, and is its MOQT client. A node that
+receives the session is its server. Two relays that fetch from each other run two sessions, one in
+each direction. Every fetch to a node uses the same session while it is open. A client session closes
+after 30 seconds without a fetch, and the next fetch opens a new one.
 
-| Channel | Direction | Data type | Lifetime |
+The session runs over node channels. A node channel is one unidirectional stream to one node, routed
+across the fabric.
+
+| Channel | Sender | Data type | Carries |
 |---|---|---|---|
-| Control | Requester to origin | `kControlSignaling` | While any transaction it carries is open |
-| Control | Origin to requester | `kControlSignaling` | While any transaction it carries is open |
-| Fetch data | Origin to requester | `kFetchNewStream` | One per accepted fetch |
+| Control | Each end, one per session | `kControlSignaling` | QMUX records: every bidirectional stream, the MOQT control stream, flow control |
+| Stream | Server | `kFetchNewStream` | One unidirectional stream: a FETCH response |
 
-Each relay keeps at most one outbound control channel to each remote node. It is shared by every
-transaction the relay writes to that node, whether the relay started the transaction or is answering
-it. A relay finishes its control channel once no transaction it has written to it is still open, and
-opens a new one when the next transaction starts.
+Streams are numbered as in WebTransport: bit 0 is set for a stream the server opened, bit 1 for a
+unidirectional stream.
 
-## Transactions
+## Channel preamble
 
-Draft-18 sends each request on its own bidirectional stream. On a shared control channel, a
-transaction stands in for that stream. Every control message is wrapped in a transaction frame:
+Every channel starts with a preamble. The receiver reads it to bind the channel to its session.
 
 ```
-Transaction Frame {
-  Transaction ID (i),
+Channel Preamble {
+  Version (8) = 1,
   Flags (8),
-  Message Length (i),
-  MOQT Control Message (..),
+  Scope (i),
+  MOQT Version (i),
+  [Stream ID (i)],
 }
 ```
 
-The MOQT control message is a complete draft-18 control message, Type (i), Length (16), Payload,
-exactly as it would be written on the request stream. Message Length is zero when a frame only ends
-or resets the transaction.
-
 | Flag | Value | Meaning |
 |---|---|---|
-| END | `0x01` | The sender's half of the transaction is finished, like a stream FIN |
-| RESET | `0x02` | The sender's half of the transaction is aborted, like a stream reset |
-| RESPONDER | `0x04` | The sender did not start the transaction |
+| FROM_CLIENT | `0x01` | The sender is the session's MOQT client |
+| CONTROL | `0x02` | The session's control channel in this direction |
 
-Unknown flags are a protocol violation, and the receiver stops the control channel.
+Stream ID is present only on a stream channel. The integers are QUIC variable-length integers. An
+unknown version or flag stops the channel.
 
-The requester picks the transaction ID, unique among its open transactions to that node. The
-RESPONDER flag keeps the two directions apart, so a transaction is identified by the requester's
-node, its ID, and the flag. A transaction is open on a channel from the sender's first frame until its
-END or RESET frame.
+A client's control channel opens the session. The server opens its own control channel back. LAPS
+runs sessions in draft-18 and scope 0. A session in another MOQT version or scope is refused: the
+server stops the client's control channel, and the client's request fails.
+
+## Control channel
+
+After the preamble, a control channel carries QMUX records (draft-ietf-quic-qmux): a record size,
+then QUIC frames. Each end first sends transport parameters with its initial stream flow control
+windows, 4 MiB per stream. Connection flow control and stream limits are not used. Records are at most
+16382 bytes.
+
+The frames are:
+
+- STREAM for every bidirectional stream and for the end's MOQT control stream
+- MAX_STREAM_DATA as the receiver reads each stream, also for streams on their own channels
+- RESET_STREAM and STOP_SENDING for a cancelled request stream
+- CONNECTION_CLOSE, which ends the session
+
+Other QUIC frames are read and dropped. DATAGRAM is not used.
 
 ## Fetch
 
-1. The requester sends a standalone FETCH on its control channel to the origin. The FETCH Request ID
-   equals the transaction ID. Joining fetches are resolved to a range on the requesting relay first.
-2. The origin answers on its own control channel to the requester, with the RESPONDER flag:
-   - REQUEST_ERROR with END, or
-   - FETCH_OK. Its half stays open until the fetch data is sent, then it sends END.
-3. After FETCH_OK, the origin opens a fetch data channel to the requester. It carries a draft-18
-   FETCH stream: FETCH_HEADER with the Request ID, then the fetch objects. Finishing the channel ends
-   the fetch.
-4. The requester sends END for its half once the fetch is over.
+1. Each end opens its unidirectional MOQT control stream with SETUP, as soon as it has the peer's
+   transport parameters. The client sends requests once the server's SETUP has arrived.
+2. The client opens a bidirectional request stream and sends a standalone FETCH. Joining fetches are
+   resolved to a range on the requesting relay first.
+3. The server answers on the request stream with FETCH_OK, or with REQUEST_ERROR and FIN.
+4. After FETCH_OK, the server opens a unidirectional stream on a channel of its own. It carries a
+   draft-18 FETCH stream: FETCH_HEADER with the Request ID, then the fetch objects. Finishing the
+   channel finishes the stream and ends the fetch. The server then finishes its half of the request
+   stream, and so does the client.
 
-The data channel and the control channel are separate streams, so the requester matches a data
-channel to its fetch by the FETCH_HEADER Request ID and accepts objects that arrive before FETCH_OK.
+The request stream and the data channel are separate, so the client matches the data channel to its
+fetch by the FETCH_HEADER Request ID. Objects that arrive before FETCH_OK are held until it.
 
-Either side cancels with RESET. Draft-18 has no FETCH_CANCEL; resetting the transaction stands in for
-resetting the request stream. The origin then resets the data channel. The requester can also stop
-the data channel.
+Either side cancels by resetting its half of the request stream and sending STOP_SENDING for the other
+half. The server then resets the data channel. The client can also stop the data channel.
 
-If a control channel closes while transactions on it are still open, those fetches fail on both
-relays.
+If a control channel closes, the session ends, and its fetches fail on both relays.
 
 ## Timeouts
 
 The requester fails a fetch with a timeout when no FETCH_OK or REQUEST_ERROR arrives within 6 seconds.
-That leaves the origin time to wait on its own publisher. After the origin ends its half, the
-requester waits 5 seconds for the data channel before resetting the fetch.
+That leaves the origin time to wait on its own publisher. After the origin ends its half of the request
+stream, the requester waits 5 seconds for the data channel before resetting the fetch.
 
 ## Code
 
-- `src/peer_control.h`: transaction frames and the draft-18 FETCH, FETCH_OK, REQUEST_ERROR, and fetch
-  stream encodings
-- `src/peer_fetch.h`: `PeerFetchTransport`, which runs the transactions and channels
+- `src/peer_control.h`: channel preamble, QMUX frames and records, and the draft-18 SETUP, FETCH,
+  FETCH_OK, REQUEST_ERROR, and fetch stream encodings
+- `src/peer_fetch.h`: `PeerFetchTransport`, which runs the sessions, streams and channels
 - `ClientManager::FetchFromPeer`: requesting relay
 - `ClientManager::AnswerPeerFetch`: origin relay

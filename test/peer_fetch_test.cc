@@ -26,6 +26,11 @@ namespace {
         return { text.begin(), text.end() };
     }
 
+    std::shared_ptr<const std::vector<std::uint8_t>> Share(quicr::Bytes bytes)
+    {
+        return std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes));
+    }
+
     /**
      * Two nodes joined by node channels. Events queue until Pump, the way the fabric posts them to its
      * connection thread, so a transport never sees a callback from inside one of its own calls.
@@ -73,6 +78,7 @@ namespace {
             bool delivered{ false };
             bool closed{ false };
             bool destination_stopped{ false };
+            quicr::Bytes bytes{};
         };
 
         Node& AddNode(std::uint64_t node_id)
@@ -127,6 +133,35 @@ namespace {
             return std::nullopt;
         }
 
+        /// Every channel `source` created of `type`, open or not, oldest first.
+        std::vector<std::uint64_t> Channels(std::uint64_t source, DataType type) const
+        {
+            std::vector<std::uint64_t> ids;
+            for (const auto& [id, channel] : channels_) {
+                if (channel.source == source && channel.type == type) {
+                    ids.push_back(id);
+                }
+            }
+            return ids;
+        }
+
+        const Channel& Get(std::uint64_t channel_id) const { return channels_.at(channel_id); }
+
+        /// Close a channel without telling either end, as before the fabric reports the close.
+        void Sever(std::uint64_t channel_id) { channels_.at(channel_id).closed = true; }
+
+        /// Queue what `source` sends on channels of `type` until Release.
+        void Hold(std::uint64_t source, DataType type) { hold_ = { source, type }; }
+
+        void Release()
+        {
+            hold_.reset();
+            for (auto& event : held_) {
+                events_.push_back(std::move(event));
+            }
+            held_.clear();
+        }
+
         bool route{ true };
 
       private:
@@ -152,7 +187,9 @@ namespace {
             auto& channel = it->second;
             const bool is_new = !channel.delivered;
             channel.delivered = true;
-            events_.push_back([this, channel_id, is_new, data = std::move(data)] {
+            channel.bytes.insert(channel.bytes.end(), data->begin(), data->end());
+            const bool held = hold_.has_value() && hold_->first == source && hold_->second == channel.type;
+            (held ? held_ : events_).push_back([this, channel_id, is_new, data = std::move(data)] {
                 const auto& channel = channels_.at(channel_id);
                 if (channel.closed && channel.destination_stopped) {
                     return;
@@ -192,6 +229,8 @@ namespace {
         std::map<std::uint64_t, Channel> channels_;
         std::uint64_t next_channel_id_{ 1 };
         std::deque<std::function<void()>> events_;
+        std::optional<std::pair<std::uint64_t, DataType>> hold_;
+        std::deque<std::function<void()>> held_;
     };
 
     struct FetchResult
@@ -201,6 +240,7 @@ namespace {
         std::optional<bool> done_reset;
         int responses{ 0 };
         int dones{ 0 };
+        int objects_before_response{ 0 };
     };
 
     FetchCallbacks Collect(FetchResult& result)
@@ -213,6 +253,7 @@ namespace {
               },
             .on_object =
               [&result](const quicr::ObjectHeaders& headers, quicr::BytesSpan payload) {
+                  result.objects_before_response += result.responses == 0;
                   result.objects.emplace_back(headers, quicr::Bytes(payload.begin(), payload.end()));
                   return true;
               },
@@ -250,7 +291,14 @@ namespace {
         static constexpr std::uint64_t kRequester = 0x1111;
         static constexpr std::uint64_t kOrigin = 0x2222;
 
-        explicit Pair(PeerFetchTransport::Timeouts timeouts = {})
+        static PeerFetchTransport::Timeouts Immediate()
+        {
+            PeerFetchTransport::Timeouts timeouts;
+            timeouts.session_idle = std::chrono::milliseconds(0);
+            return timeouts;
+        }
+
+        explicit Pair(PeerFetchTransport::Timeouts timeouts = Immediate())
           : requester_node(fabric.AddNode(kRequester))
           , origin_node(fabric.AddNode(kOrigin))
           , requester(requester_node, spdlog::default_logger(), timeouts)
@@ -264,8 +312,8 @@ namespace {
         {
             CHECK(requester.ControlChannelCount() == 0);
             CHECK(origin.ControlChannelCount() == 0);
-            CHECK(requester.TransactionCount() == 0);
-            CHECK(origin.TransactionCount() == 0);
+            CHECK(requester.FetchCount() == 0);
+            CHECK(origin.FetchCount() == 0);
             CHECK(fabric.OpenChannels(DataType::kControlSignaling) == 0);
             CHECK(fabric.OpenChannels(DataType::kFetchNewStream) == 0);
         }
@@ -278,39 +326,170 @@ namespace {
     };
 }
 
-TEST_CASE("transaction frames split across chunks")
-{
-    const auto first = EncodeTransactionFrame({ 7, kTransactionEnd, Payload("hello") });
-    const auto second = EncodeTransactionFrame({ 300, kTransactionReset | kTransactionResponder, {} });
-
-    quicr::Bytes bytes = first;
-    bytes.insert(bytes.end(), second.begin(), second.end());
-
-    TransactionFrameReader reader;
-    std::vector<TransactionFrame> frames;
-    for (const auto byte : bytes) {
-        reader.Push(std::span(&byte, 1));
-        while (auto frame = reader.Next()) {
-            frames.push_back(std::move(*frame));
+namespace {
+    quicr::Bytes Hex(std::initializer_list<int> bytes)
+    {
+        quicr::Bytes out;
+        for (const auto byte : bytes) {
+            out.push_back(static_cast<std::uint8_t>(byte));
         }
+        return out;
     }
 
-    REQUIRE(frames.size() == 2);
-    CHECK(frames[0].transaction_id == 7);
-    CHECK(frames[0].End());
-    CHECK_FALSE(frames[0].FromResponder());
-    CHECK(frames[0].message == Payload("hello"));
-    CHECK(frames[1].transaction_id == 300);
-    CHECK(frames[1].Reset());
-    CHECK(frames[1].FromResponder());
-    CHECK(frames[1].message.empty());
+    std::vector<qmux::Frame> ReadFrames(const quicr::Bytes& bytes, std::size_t chunk = 1)
+    {
+        qmux::RecordReader reader;
+        std::vector<qmux::Frame> frames;
+        for (std::size_t i = 0; i < bytes.size(); i += chunk) {
+            reader.Push(std::span(bytes).subspan(i, std::min(chunk, bytes.size() - i)));
+            while (auto frame = reader.Next()) {
+                frames.push_back(std::move(*frame));
+            }
+        }
+        return frames;
+    }
+
+    /// The frames of every record after a channel's preamble.
+    std::vector<qmux::Frame> ControlFrames(const quicr::Bytes& channel_bytes)
+    {
+        const auto decoded = DecodeChannelPreamble(channel_bytes);
+        REQUIRE(decoded.status == DecodedPreamble::Status::kOk);
+        return ReadFrames(quicr::Bytes(channel_bytes.begin() + static_cast<std::ptrdiff_t>(decoded.length),
+                                       channel_bytes.end()),
+                          channel_bytes.size());
+    }
 }
 
-TEST_CASE("transaction frame with unknown flags is rejected")
+TEST_CASE("channel preamble matches moqx's encoding")
 {
-    TransactionFrameReader reader;
-    reader.Push(EncodeTransactionFrame({ 1, 0x80, {} }));
-    CHECK_THROWS_AS(reader.Next(), quicr::messages::ProtocolViolationException);
+    // moqx: version 1, flags (1 from client, 2 control), QUIC varint scope and MOQT version, then the
+    // stream id on a non-control channel.
+    const ChannelPreamble control{ .from_client = true, .control = true, .scope = 0, .moqt_version = 0xff000012 };
+    CHECK(control.Encode() == Hex({ 0x01, 0x03, 0x00, 0xC0, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x12 }));
+
+    const ChannelPreamble stream{ .scope = 300, .moqt_version = 0xff000012, .stream_id = 7 };
+    CHECK(stream.Encode() ==
+          Hex({ 0x01, 0x00, 0x41, 0x2C, 0xC0, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x12, 0x07 }));
+
+    for (const auto& preamble : { control, stream }) {
+        auto bytes = preamble.Encode();
+        const auto size = bytes.size();
+        bytes.push_back(0xAA);
+        const auto decoded = DecodeChannelPreamble(bytes);
+        REQUIRE(decoded.status == DecodedPreamble::Status::kOk);
+        CHECK(decoded.length == size);
+        CHECK(decoded.preamble.from_client == preamble.from_client);
+        CHECK(decoded.preamble.control == preamble.control);
+        CHECK(decoded.preamble.scope == preamble.scope);
+        CHECK(decoded.preamble.moqt_version == preamble.moqt_version);
+        CHECK(decoded.preamble.stream_id == preamble.stream_id);
+    }
+}
+
+TEST_CASE("channel preamble waits for all of its bytes and rejects unknown versions and flags")
+{
+    const auto bytes = ChannelPreamble{ .moqt_version = 0xff000012, .stream_id = 3 }.Encode();
+    for (std::size_t size = 0; size < bytes.size(); ++size) {
+        CHECK(DecodeChannelPreamble(std::span(bytes).first(size)).status == DecodedPreamble::Status::kNeedMore);
+    }
+    CHECK(DecodeChannelPreamble(Hex({ 0x02 })).status == DecodedPreamble::Status::kInvalid);
+    CHECK(DecodeChannelPreamble(Hex({ 0x01, 0x04, 0x00, 0x00 })).status == DecodedPreamble::Status::kInvalid);
+}
+
+TEST_CASE("transport parameters match proxygen's QMUX encoding")
+{
+    qmux::RecordWriter writer;
+    writer.Add(qmux::TransportParameters{ .max_stream_data_bidi_local = 4 * 1024 * 1024,
+                                          .max_stream_data_bidi_remote = 4 * 1024 * 1024,
+                                          .max_stream_data_uni = 4 * 1024 * 1024 });
+    // Record size, the 8-byte frame type, payload length, then id, value length, value per parameter.
+    CHECK(writer.Take() == Hex({ 0x1B, 0xFF, 0x51, 0x53, 0x30, 0x0D, 0x0A, 0x0D, 0x0A, 0x12, 0x05, 0x04, 0x80, 0x40,
+                                 0x00, 0x00, 0x06, 0x04, 0x80, 0x40, 0x00, 0x00, 0x07, 0x04, 0x80, 0x40, 0x00, 0x00 }));
+}
+
+TEST_CASE("QMUX frames round trip across chunks")
+{
+    qmux::RecordWriter writer;
+    writer.Add(qmux::TransportParameters{ .max_stream_data_bidi_local = 1, .max_stream_data_uni = 70000 });
+    writer.Add(qmux::Stream{ 4, Payload("fetch"), false });
+    writer.Add(qmux::Stream{ 4, {}, true });
+    writer.Add(qmux::ResetStream{ 8, 1, 42 });
+    writer.Add(qmux::StopSending{ 8, 1 });
+    writer.Add(qmux::MaxStreamData{ 7, 1u << 30 });
+    writer.Add(qmux::ConnectionClose{ 3, "bye" });
+    const auto bytes = writer.Take();
+
+    for (const std::size_t chunk : { std::size_t{ 1 }, std::size_t{ 5 }, bytes.size() }) {
+        const auto frames = ReadFrames(bytes, chunk);
+        REQUIRE(frames.size() == 7);
+
+        const auto& params = std::get<qmux::TransportParameters>(frames[0]);
+        CHECK(params.max_stream_data_bidi_local == 1);
+        CHECK(params.max_stream_data_bidi_remote == 0);
+        CHECK(params.max_stream_data_uni == 70000);
+
+        CHECK(std::get<qmux::Stream>(frames[1]).stream_id == 4);
+        CHECK(std::get<qmux::Stream>(frames[1]).data == Payload("fetch"));
+        CHECK_FALSE(std::get<qmux::Stream>(frames[1]).fin);
+        CHECK(std::get<qmux::Stream>(frames[2]).data.empty());
+        CHECK(std::get<qmux::Stream>(frames[2]).fin);
+
+        CHECK(std::get<qmux::ResetStream>(frames[3]).stream_id == 8);
+        CHECK(std::get<qmux::ResetStream>(frames[3]).error_code == 1);
+        CHECK(std::get<qmux::ResetStream>(frames[3]).final_size == 42);
+        CHECK(std::get<qmux::StopSending>(frames[4]).stream_id == 8);
+        CHECK(std::get<qmux::MaxStreamData>(frames[5]).stream_id == 7);
+        CHECK(std::get<qmux::MaxStreamData>(frames[5]).maximum == 1u << 30);
+        CHECK(std::get<qmux::ConnectionClose>(frames[6]).error_code == 3);
+        CHECK(std::get<qmux::ConnectionClose>(frames[6]).reason == "bye");
+    }
+}
+
+TEST_CASE("QMUX reader skips frames relays do not use and reads every STREAM form")
+{
+    // PADDING, PING, MAX_DATA, MAX_STREAMS, DATA_BLOCKED, STREAM_DATA_BLOCKED, QX_PING, then
+    // STREAM with offset and length, then STREAM without length, which runs to the end of the record.
+    const auto record = Hex({ 0x00, 0x01, 0x10, 0x05, 0x12, 0x07, 0x14, 0x09, 0x15, 0x02, 0x03, 0x95, 0x22, 0x8C,
+                              0x06, 0x01, 0x0E, 0x02, 0x05, 0x02, 'h', 'i', 0x09, 0x06, 'e', 'n', 'd' });
+    quicr::Bytes bytes = Hex({ static_cast<int>(record.size()) });
+    bytes.insert(bytes.end(), record.begin(), record.end());
+
+    const auto frames = ReadFrames(bytes);
+    REQUIRE(frames.size() == 2);
+    CHECK(std::get<qmux::Stream>(frames[0]).stream_id == 2);
+    CHECK(std::get<qmux::Stream>(frames[0]).data == Payload("hi"));
+    CHECK(std::get<qmux::Stream>(frames[1]).stream_id == 6);
+    CHECK(std::get<qmux::Stream>(frames[1]).data == Payload("end"));
+    CHECK(std::get<qmux::Stream>(frames[1]).fin);
+}
+
+TEST_CASE("QMUX reader rejects unknown frames and oversized records")
+{
+    CHECK_THROWS_AS(ReadFrames(Hex({ 0x01, 0x20 })), quicr::messages::ProtocolViolationException);
+    CHECK_THROWS_AS(ReadFrames(Hex({ 0x80, 0x00, 0x40, 0x00 })), quicr::messages::ProtocolViolationException);
+}
+
+TEST_CASE("record writer keeps every record within the QMUX limit")
+{
+    qmux::RecordWriter writer;
+    const quicr::Bytes chunk(qmux::kMaxStreamChunk, 0x5A);
+    for (int i = 0; i < 3; ++i) {
+        writer.Add(qmux::Stream{ 0, chunk, false });
+        writer.Add(qmux::MaxStreamData{ 3, 100 });
+    }
+    const auto bytes = writer.Take();
+
+    std::size_t pos = 0;
+    int records = 0;
+    while (pos < bytes.size()) {
+        const auto size = (static_cast<std::size_t>(bytes[pos] & 0x3F) << 8) | bytes[pos + 1];
+        CHECK(size <= qmux::kMaxRecordSize);
+        pos += 2 + size;
+        ++records;
+    }
+    CHECK(pos == bytes.size());
+    CHECK(records == 3);
+    CHECK(ReadFrames(bytes, bytes.size()).size() == 6);
 }
 
 TEST_CASE("draft-18 control messages round trip")
@@ -358,6 +537,33 @@ TEST_CASE("draft-18 control messages round trip")
         CHECK(decoded.end_of_track);
         CHECK(decoded.end_location == quicr::messages::Location{ 8, 9 });
         CHECK(decoded.publisher_group_order == quicr::messages::GroupOrder::kDescending);
+    }
+
+    SUBCASE("SETUP read off a stream in pieces")
+    {
+        const auto setup = EncodeSetup();
+        const auto fetch = EncodeFetch({ .request_id = 0,
+                                         .track_full_name = TestTrack(),
+                                         .start = { 0, 0 },
+                                         .end = { 1, std::nullopt },
+                                         .priority = 128,
+                                         .group_order = std::nullopt });
+        quicr::Bytes bytes = setup;
+        bytes.insert(bytes.end(), fetch.begin(), fetch.end());
+
+        ControlMessageReader reader;
+        std::vector<OwnedControlMessage> messages;
+        for (const auto byte : bytes) {
+            reader.Push(std::span(&byte, 1));
+            while (auto message = reader.Next()) {
+                messages.push_back(std::move(*message));
+            }
+        }
+        REQUIRE(messages.size() == 2);
+        CHECK(messages[0].type == quicr::messages::ControlMessageType::kSetup);
+        CHECK_NOTHROW(DecodeSetup(messages[0].payload));
+        CHECK(messages[1].type == quicr::messages::ControlMessageType::kFetch);
+        CHECK(DecodeFetch(messages[1].payload).track_full_name.name == TestTrack().name);
     }
 
     SUBCASE("REQUEST_ERROR")
@@ -456,6 +662,7 @@ TEST_CASE("peer fetch accepted with objects")
     CHECK(result.responses == 1);
     CHECK(result.dones == 1);
     CHECK(result.done_reset == false);
+    CHECK(result.objects_before_response == 0);
     pair.CheckIdle();
 }
 
@@ -508,7 +715,7 @@ TEST_CASE("dropping an unanswered responder rejects the fetch")
     pair.CheckIdle();
 }
 
-TEST_CASE("concurrent fetches share one control channel per direction")
+TEST_CASE("concurrent fetches share one session")
 {
     Pair pair;
 
@@ -545,11 +752,11 @@ TEST_CASE("concurrent fetches share one control channel per direction")
     CHECK(second.dones == 1);
     pair.CheckIdle();
 
-    // A later fetch opens new control channels.
+    // A later fetch opens a new session.
     FetchResult third;
     REQUIRE(pair.requester.Fetch(Pair::kOrigin, TestRequest(), Collect(third)).has_value());
     pair.fabric.Pump();
-    CHECK(pair.fabric.ChannelsCreated(DataType::kControlSignaling) == 3);
+    CHECK(pair.fabric.ChannelsCreated(DataType::kControlSignaling) == 4);
 }
 
 TEST_CASE("requester cancel reaches the origin")
@@ -611,7 +818,9 @@ TEST_CASE("on_object returning false cancels the fetch")
 
 TEST_CASE("fetch times out without a response")
 {
-    Pair pair({ .response = std::chrono::milliseconds(200), .data = std::chrono::milliseconds(200) });
+    Pair pair({ .response = std::chrono::milliseconds(200),
+                .data = std::chrono::milliseconds(200),
+                .session_idle = std::chrono::milliseconds(0) });
 
     std::shared_ptr<FetchResponder> responder;
     pair.origin.SetFetchHandler([&](std::shared_ptr<FetchResponder> r) { responder = std::move(r); });
@@ -674,19 +883,373 @@ TEST_CASE("fetch to an unreachable node fails immediately")
     CHECK_FALSE(pair.requester.Fetch(Pair::kOrigin, TestRequest(), Collect(result)).has_value());
     CHECK(result.responses == 0);
     CHECK(result.dones == 0);
-    CHECK(pair.requester.TransactionCount() == 0);
+    CHECK(pair.requester.FetchCount() == 0);
 }
 
 TEST_CASE("data channel for an unknown fetch is stopped")
 {
     Pair pair;
 
+    std::shared_ptr<FetchResponder> responder;
+    pair.origin.SetFetchHandler([&](std::shared_ptr<FetchResponder> r) { responder = std::move(r); });
+    FetchResult result;
+    REQUIRE(pair.requester.Fetch(Pair::kOrigin, TestRequest(), Collect(result)).has_value());
+    pair.fabric.Pump();
+    REQUIRE(responder);
+
     const auto created = pair.origin_node.CreateNodeChannel(Pair::kRequester, DataType::kFetchNewStream, 1);
     REQUIRE(created.status == NodeChannelStatus::kOk);
-    FetchStreamWriter writer(999, quicr::messages::GroupOrder::kAscending);
-    auto header = std::make_shared<const std::vector<std::uint8_t>>(writer.Header());
-    REQUIRE(pair.origin_node.SendToNodeChannel(created.channel_id, header) == NodeChannelStatus::kOk);
+    auto bytes = ChannelPreamble{ .moqt_version = kMoqtVersionDraft18, .stream_id = 103 }.Encode();
+    const auto header = FetchStreamWriter(999, quicr::messages::GroupOrder::kAscending).Header();
+    bytes.insert(bytes.end(), header.begin(), header.end());
+    REQUIRE(pair.origin_node.SendToNodeChannel(created.channel_id,
+                                               std::make_shared<const std::vector<std::uint8_t>>(bytes)) ==
+            NodeChannelStatus::kOk);
     pair.fabric.Pump();
 
-    CHECK(pair.fabric.OpenChannels(DataType::kFetchNewStream) == 0);
+    CHECK(pair.fabric.Get(created.channel_id).closed);
+    CHECK(result.dones == 0);
+    CHECK(responder->Accept({ .largest_location = { 1, 0 } }));
+    CHECK(responder->Finish());
+    pair.fabric.Pump();
+    CHECK(result.dones == 1);
+    CHECK(result.done_reset == false);
+    pair.CheckIdle();
+}
+
+TEST_CASE("channels without a valid preamble are stopped")
+{
+    Pair pair;
+
+    const auto created = pair.origin_node.CreateNodeChannel(Pair::kRequester, DataType::kFetchNewStream, 1);
+    REQUIRE(created.status == NodeChannelStatus::kOk);
+    const auto header = FetchStreamWriter(1, quicr::messages::GroupOrder::kAscending).Header();
+    REQUIRE(pair.origin_node.SendToNodeChannel(created.channel_id,
+                                               std::make_shared<const std::vector<std::uint8_t>>(header)) ==
+            NodeChannelStatus::kOk);
+
+    // A stream channel for a session that does not exist.
+    const auto orphan = pair.origin_node.CreateNodeChannel(Pair::kRequester, DataType::kFetchNewStream, 1);
+    REQUIRE(orphan.status == NodeChannelStatus::kOk);
+    REQUIRE(pair.origin_node.SendToNodeChannel(
+              orphan.channel_id,
+              Share(ChannelPreamble{ .moqt_version = kMoqtVersionDraft18, .stream_id = 7 }.Encode())) ==
+            NodeChannelStatus::kOk);
+    pair.fabric.Pump();
+
+    CHECK(pair.fabric.Get(created.channel_id).closed);
+    CHECK(pair.fabric.Get(orphan.channel_id).closed);
+}
+
+TEST_CASE("sessions in another MOQT version or scope are refused")
+{
+    for (const auto& [version, scope] : { std::pair<std::uint64_t, std::uint64_t>{ 0xff000016, 0 },
+                                          std::pair<std::uint64_t, std::uint64_t>{ kMoqtVersionDraft18, 1 } }) {
+        Pair pair;
+        const auto created = pair.requester_node.CreateNodeChannel(Pair::kOrigin, DataType::kControlSignaling, 0);
+        REQUIRE(created.status == NodeChannelStatus::kOk);
+        auto bytes =
+          ChannelPreamble{ .from_client = true, .control = true, .scope = scope, .moqt_version = version }.Encode();
+        qmux::RecordWriter records;
+        records.Add(qmux::TransportParameters{ .max_stream_data_uni = 1000 });
+        const auto params = records.Take();
+        bytes.insert(bytes.end(), params.begin(), params.end());
+        REQUIRE(pair.requester_node.SendToNodeChannel(created.channel_id, Share(std::move(bytes))) ==
+                NodeChannelStatus::kOk);
+        pair.fabric.Pump();
+
+        CHECK(pair.fabric.Get(created.channel_id).closed);
+        CHECK(pair.origin.ControlChannelCount() == 0);
+        CHECK(pair.fabric.ChannelsCreated(DataType::kControlSignaling) == 1);
+    }
+}
+
+TEST_CASE("requester session bytes follow moqx's channel format")
+{
+    Pair pair;
+    std::shared_ptr<FetchResponder> responder;
+    pair.origin.SetFetchHandler([&](std::shared_ptr<FetchResponder> r) { responder = std::move(r); });
+
+    FetchResult result;
+    REQUIRE(pair.requester.Fetch(Pair::kOrigin, TestRequest(), Collect(result)).has_value());
+    pair.fabric.Pump();
+    REQUIRE(responder);
+    REQUIRE(responder->Accept({ .largest_location = { 2, 0 } }));
+    pair.fabric.Pump();
+
+    const auto requester_control = pair.fabric.Channels(Pair::kRequester, DataType::kControlSignaling);
+    REQUIRE(requester_control.size() == 1);
+    const auto& out = pair.fabric.Get(requester_control[0]).bytes;
+    const auto preamble = DecodeChannelPreamble(out);
+    REQUIRE(preamble.status == DecodedPreamble::Status::kOk);
+    CHECK(preamble.preamble.from_client);
+    CHECK(preamble.preamble.control);
+    CHECK(preamble.preamble.scope == 0);
+    CHECK(preamble.preamble.moqt_version == kMoqtVersionDraft18);
+
+    // Transport parameters first, then SETUP on the client's control stream and FETCH on its first
+    // request stream, with the client's first request id.
+    const auto frames = ControlFrames(out);
+    REQUIRE(frames.size() >= 3);
+    CHECK(std::holds_alternative<qmux::TransportParameters>(frames[0]));
+    const auto& setup = std::get<qmux::Stream>(frames[1]);
+    CHECK(setup.stream_id == 2);
+    CHECK_FALSE(setup.fin);
+    CHECK(SplitControlMessage(setup.data).type == quicr::messages::ControlMessageType::kSetup);
+    const auto& fetch = std::get<qmux::Stream>(frames[2]);
+    CHECK(fetch.stream_id == 0);
+    const auto message = SplitControlMessage(fetch.data);
+    REQUIRE(message.type == quicr::messages::ControlMessageType::kFetch);
+    CHECK(DecodeFetch(message.payload).request_id == 0);
+
+    // The origin answers on a control channel of its own, and sends the objects on server
+    // unidirectional stream 7, after its control stream 3.
+    const auto origin_control = pair.fabric.Channels(Pair::kOrigin, DataType::kControlSignaling);
+    REQUIRE(origin_control.size() == 1);
+    const auto origin_frames = ControlFrames(pair.fabric.Get(origin_control[0]).bytes);
+    REQUIRE(origin_frames.size() >= 3);
+    CHECK(std::holds_alternative<qmux::TransportParameters>(origin_frames[0]));
+    CHECK(std::get<qmux::Stream>(origin_frames[1]).stream_id == 3);
+    CHECK(std::get<qmux::Stream>(origin_frames[2]).stream_id == 0);
+    CHECK(SplitControlMessage(std::get<qmux::Stream>(origin_frames[2]).data).type ==
+          quicr::messages::ControlMessageType::kFetchOk);
+
+    const auto data = pair.fabric.Channels(Pair::kOrigin, DataType::kFetchNewStream);
+    REQUIRE(data.size() == 1);
+    const auto data_preamble = DecodeChannelPreamble(pair.fabric.Get(data[0]).bytes);
+    REQUIRE(data_preamble.status == DecodedPreamble::Status::kOk);
+    CHECK_FALSE(data_preamble.preamble.from_client);
+    CHECK_FALSE(data_preamble.preamble.control);
+    CHECK(data_preamble.preamble.stream_id == 7);
+
+    responder->Finish();
+    pair.fabric.Pump();
+    CHECK(result.dones == 1);
+}
+
+TEST_CASE("objects that arrive before FETCH_OK are held until it")
+{
+    Pair pair;
+    std::shared_ptr<FetchResponder> responder;
+    pair.origin.SetFetchHandler([&](std::shared_ptr<FetchResponder> r) { responder = std::move(r); });
+
+    FetchResult result;
+    REQUIRE(pair.requester.Fetch(Pair::kOrigin, TestRequest(), Collect(result)).has_value());
+    pair.fabric.Pump();
+    REQUIRE(responder);
+
+    pair.fabric.Hold(Pair::kOrigin, DataType::kControlSignaling);
+    REQUIRE(responder->Accept({ .largest_location = { 1, 1 } }));
+    const auto payload = Payload("early");
+    CHECK(responder->PublishObject(Object(1, 0, payload.size()), payload));
+    CHECK(responder->PublishObject(Object(1, 1, payload.size()), payload));
+    CHECK(responder->Finish());
+    pair.fabric.Pump();
+
+    CHECK(result.responses == 0);
+    CHECK(result.objects.empty());
+    CHECK(result.dones == 0);
+
+    pair.fabric.Release();
+    pair.fabric.Pump();
+    CHECK(result.responses == 1);
+    REQUIRE(result.objects.size() == 2);
+    CHECK(result.objects_before_response == 0);
+    CHECK(result.dones == 1);
+    CHECK(result.done_reset == false);
+    pair.CheckIdle();
+}
+
+TEST_CASE("origin waits for flow control credit")
+{
+    Pair pair;
+    std::shared_ptr<FetchResponder> responder;
+    pair.origin.SetFetchHandler([&](std::shared_ptr<FetchResponder> r) { responder = std::move(r); });
+
+    FetchResult result;
+    REQUIRE(pair.requester.Fetch(Pair::kOrigin, TestRequest(), Collect(result)).has_value());
+    pair.fabric.Pump();
+    REQUIRE(responder);
+    REQUIRE(responder->Accept({ .largest_location = { 1, 5 } }));
+
+    constexpr std::size_t kObjectSize = 1024 * 1024;
+    const quicr::Bytes payload(kObjectSize, 0x42);
+    for (std::uint64_t object = 0; object < 6; ++object) {
+        CHECK(responder->PublishObject(Object(1, object, payload.size()), payload));
+    }
+    CHECK(responder->Finish());
+
+    // The requester grants 4 MiB per stream until it reads.
+    const auto data = pair.fabric.Channels(Pair::kOrigin, DataType::kFetchNewStream);
+    REQUIRE(data.size() == 1);
+    const auto preamble = DecodeChannelPreamble(pair.fabric.Get(data[0]).bytes);
+    REQUIRE(preamble.status == DecodedPreamble::Status::kOk);
+    CHECK(pair.fabric.Get(data[0]).bytes.size() - preamble.length == 4 * 1024 * 1024);
+    CHECK_FALSE(pair.fabric.Get(data[0]).closed);
+
+    pair.fabric.Pump();
+    REQUIRE(result.objects.size() == 6);
+    for (const auto& [headers, bytes] : result.objects) {
+        CHECK(bytes == payload);
+    }
+    CHECK(result.dones == 1);
+    CHECK(result.done_reset == false);
+    pair.CheckIdle();
+}
+
+TEST_CASE("an idle client session is reused, then closed")
+{
+    auto timeouts = Pair::Immediate();
+    timeouts.session_idle = std::chrono::milliseconds(200);
+    Pair pair(timeouts);
+    pair.origin.SetFetchHandler([](std::shared_ptr<FetchResponder> r) {
+        r->Accept({ .largest_location = { 1, 0 } });
+        r->Finish();
+    });
+
+    FetchResult first;
+    REQUIRE(pair.requester.Fetch(Pair::kOrigin, TestRequest(), Collect(first)).has_value());
+    pair.fabric.Pump();
+    CHECK(first.dones == 1);
+    CHECK(pair.requester.ControlChannelCount() == 1);
+
+    FetchResult second;
+    REQUIRE(pair.requester.Fetch(Pair::kOrigin, TestRequest(), Collect(second)).has_value());
+    pair.fabric.Pump();
+    CHECK(second.dones == 1);
+    CHECK(second.done_reset == false);
+    CHECK(pair.fabric.ChannelsCreated(DataType::kControlSignaling) == 2);
+
+    for (int i = 0; i < 50 && pair.requester.ControlChannelCount() > 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    pair.fabric.Pump();
+    pair.CheckIdle();
+}
+
+TEST_CASE("closing an idle session at once leaves fetches to other nodes running")
+{
+    Pair pair;
+    constexpr std::uint64_t kSecondOrigin = 0x3333;
+    auto& second_node = pair.fabric.AddNode(kSecondOrigin);
+    PeerFetchTransport second(second_node, spdlog::default_logger(), Pair::Immediate());
+    second_node.transport = &second;
+
+    std::shared_ptr<FetchResponder> first_responder;
+    std::shared_ptr<FetchResponder> second_responder;
+    pair.origin.SetFetchHandler([&](std::shared_ptr<FetchResponder> r) { first_responder = std::move(r); });
+    second.SetFetchHandler([&](std::shared_ptr<FetchResponder> r) { second_responder = std::move(r); });
+
+    FetchResult first;
+    FetchResult other;
+    REQUIRE(pair.requester.Fetch(Pair::kOrigin, TestRequest(), Collect(first)).has_value());
+    REQUIRE(pair.requester.Fetch(kSecondOrigin, TestRequest(), Collect(other)).has_value());
+    pair.fabric.Pump();
+    REQUIRE(first_responder);
+    REQUIRE(second_responder);
+
+    REQUIRE(first_responder->Accept({ .largest_location = { 1, 0 } }));
+    REQUIRE(first_responder->Finish());
+    pair.fabric.Pump();
+    CHECK(first.dones == 1);
+    CHECK(other.dones == 0);
+    CHECK(pair.requester.ControlChannelCount() == 1);
+    CHECK(pair.requester.FetchCount() == 1);
+
+    REQUIRE(second_responder->Accept({ .largest_location = { 1, 0 } }));
+    REQUIRE(second_responder->Finish());
+    pair.fabric.Pump();
+    CHECK(other.dones == 1);
+    CHECK(other.done_reset == false);
+    CHECK(second.ControlChannelCount() == 0);
+    CHECK(second.FetchCount() == 0);
+    pair.CheckIdle();
+}
+
+TEST_CASE("requester stopping a finished response drops the data still queued")
+{
+    auto timeouts = Pair::Immediate();
+    timeouts.session_idle = std::chrono::seconds(30);
+    Pair pair(timeouts);
+    std::shared_ptr<FetchResponder> responder;
+    pair.origin.SetFetchHandler([&](std::shared_ptr<FetchResponder> r) { responder = std::move(r); });
+
+    FetchResult result;
+    auto callbacks = Collect(result);
+    callbacks.on_object = [](const quicr::ObjectHeaders&, quicr::BytesSpan) { return false; };
+    REQUIRE(pair.requester.Fetch(Pair::kOrigin, TestRequest(), std::move(callbacks)).has_value());
+    pair.fabric.Pump();
+    REQUIRE(responder);
+
+    // More than the requester's 4 MiB window is still queued when the response finishes.
+    REQUIRE(responder->Accept({ .largest_location = { 1, 5 } }));
+    const quicr::Bytes payload(1024 * 1024, 0x42);
+    for (std::uint64_t object = 0; object < 6; ++object) {
+        CHECK(responder->PublishObject(Object(1, object, payload.size()), payload));
+    }
+    CHECK(responder->Finish());
+    pair.fabric.Pump();
+
+    CHECK(result.dones == 1);
+    CHECK(result.done_reset == true);
+    CHECK(pair.requester.FetchCount() == 0);
+    CHECK(pair.origin.FetchCount() == 0);
+    const auto data = pair.fabric.Channels(Pair::kOrigin, DataType::kFetchNewStream);
+    REQUIRE(data.size() == 1);
+    CHECK(pair.fabric.Get(data[0]).closed);
+
+    // The session stays in use.
+    pair.origin.SetFetchHandler([](std::shared_ptr<FetchResponder> r) {
+        r->Accept({ .largest_location = { 1, 0 } });
+        r->Finish();
+    });
+    FetchResult next;
+    REQUIRE(pair.requester.Fetch(Pair::kOrigin, TestRequest(), Collect(next)).has_value());
+    pair.fabric.Pump();
+    CHECK(next.dones == 1);
+    CHECK(next.done_reset == false);
+    CHECK(pair.fabric.ChannelsCreated(DataType::kControlSignaling) == 2);
+}
+
+TEST_CASE("a fetch on a session whose control channel is gone goes out on a new session")
+{
+    auto timeouts = Pair::Immediate();
+    timeouts.session_idle = std::chrono::seconds(30);
+    Pair pair(timeouts);
+    pair.origin.SetFetchHandler([](std::shared_ptr<FetchResponder> r) {
+        r->Accept({ .largest_location = { 1, 0 } });
+        r->Finish();
+    });
+
+    FetchResult first;
+    REQUIRE(pair.requester.Fetch(Pair::kOrigin, TestRequest(), Collect(first)).has_value());
+    pair.fabric.Pump();
+    CHECK(first.dones == 1);
+
+    auto control = pair.fabric.FindChannel(Pair::kRequester, DataType::kControlSignaling);
+    REQUIRE(control.has_value());
+    pair.fabric.Sever(*control);
+
+    FetchResult second;
+    REQUIRE(pair.requester.Fetch(Pair::kOrigin, TestRequest(), Collect(second)).has_value());
+    pair.fabric.Pump();
+    REQUIRE(second.response.has_value());
+    CHECK(std::holds_alternative<FetchAccepted>(*second.response));
+    CHECK(second.dones == 1);
+    CHECK(second.done_reset == false);
+    CHECK(pair.fabric.Channels(Pair::kRequester, DataType::kControlSignaling).size() == 2);
+
+    // With no route for a new session, the fetch is not sent and no callback runs.
+    control = pair.fabric.FindChannel(Pair::kRequester, DataType::kControlSignaling);
+    REQUIRE(control.has_value());
+    pair.fabric.Sever(*control);
+    pair.fabric.route = false;
+
+    FetchResult third;
+    CHECK_FALSE(pair.requester.Fetch(Pair::kOrigin, TestRequest(), Collect(third)).has_value());
+    pair.fabric.Pump();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK(third.responses == 0);
+    CHECK(third.dones == 0);
+    CHECK(pair.requester.FetchCount() == 0);
 }

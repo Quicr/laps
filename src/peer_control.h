@@ -9,75 +9,191 @@
 #include <quicr/track_name.h>
 
 #include <cstdint>
+#include <deque>
 #include <optional>
 #include <span>
 #include <string>
+#include <variant>
 #include <vector>
 
 /**
  * @file
- * @brief Wire format of MOQT control messages carried between relays on moq-fabric node channels
+ * @brief Wire format of the MOQT sessions relays run over moq-fabric node channels
  *
- * @details MOQT draft-18 sends each request on its own bidirectional stream. A node channel is one
- *      unidirectional stream to one node, so relays share one control channel per direction and wrap
- *      every control message in a transaction frame. The transaction id stands in for the request
- *      stream. END and RESET stand in for that stream's FIN and reset. See docs/peering-fetch.md.
+ * @details The format is moqx's: every channel opens with a ChannelPreamble. Each end of a session has one
+ *      control channel that carries QMUX records: transport parameters, flow control, and the STREAM frames
+ *      of every bidirectional stream and of its MOQT control stream. Every other unidirectional stream has a
+ *      channel of its own. LAPS runs the sessions in MOQT draft-18. See docs/peering-fetch.md.
  */
 namespace laps::peering {
 
-    /// Flag bits of a transaction frame.
-    inline constexpr std::uint8_t kTransactionEnd = 0x01;       ///< Sender's half of the transaction is finished
-    inline constexpr std::uint8_t kTransactionReset = 0x02;     ///< Sender's half of the transaction is aborted
-    inline constexpr std::uint8_t kTransactionResponder = 0x04; ///< Sender did not start the transaction
-    inline constexpr std::uint8_t kTransactionKnownFlags =
-      kTransactionEnd | kTransactionReset | kTransactionResponder;
+    /// MOQT version of the sessions LAPS opens and answers.
+    inline constexpr std::uint64_t kMoqtVersionDraft18 = 0xff000012;
 
-    /// Largest control message a frame may carry: an 8-byte type, the 16-bit length, and its payload.
-    inline constexpr std::size_t kMaxControlMessageSize = 8 + 2 + 0xFFFF;
-
-    /**
-     * @brief One transaction frame on a control channel
-     *
-     * @details Wire format:
-     *      Transaction ID (i), Flags (8), Message Length (i), MOQT Control Message (..)
-     *      The message is one complete draft-18 control message: Type (i), Length (16), Payload.
-     *      Message Length is zero when the frame only ends or resets the transaction.
-     */
-    struct TransactionFrame
+    /// WebTransport stream numbering: bit 0 is set for a server-initiated stream, bit 1 for a unidirectional one.
+    constexpr bool IsServerStream(std::uint64_t stream_id) noexcept
     {
-        std::uint64_t transaction_id{ 0 };
-        std::uint8_t flags{ 0 };
-        quicr::Bytes message;
+        return (stream_id & 1) != 0;
+    }
+    constexpr bool IsUniStream(std::uint64_t stream_id) noexcept
+    {
+        return (stream_id & 2) != 0;
+    }
 
-        bool End() const noexcept { return flags & kTransactionEnd; }
-        bool Reset() const noexcept { return flags & kTransactionReset; }
-        bool FromResponder() const noexcept { return flags & kTransactionResponder; }
+    /// The first bytes of every node channel a session opens.
+    struct ChannelPreamble
+    {
+        static constexpr std::uint8_t kVersion = 1;
+        static constexpr std::uint8_t kFlagFromClient = 0x01;
+        static constexpr std::uint8_t kFlagControl = 0x02;
+        /// Version, flags, and three 8-byte varints.
+        static constexpr std::size_t kMaxSize = 26;
+
+        /// The sender is the session's MOQT client.
+        bool from_client{ false };
+        /// The session's control channel in this direction.
+        bool control{ false };
+        std::uint64_t scope{ 0 };
+        /// The session's MOQT version. A server answers in the version its client sent.
+        std::uint64_t moqt_version{ 0 };
+        /// The stream a non-control channel carries. Not encoded on a control channel.
+        std::uint64_t stream_id{ 0 };
+
+        quicr::Bytes Encode() const;
     };
 
-    quicr::Bytes EncodeTransactionFrame(const TransactionFrame& frame);
+    struct DecodedPreamble
+    {
+        enum class Status
+        {
+            kNeedMore,
+            kInvalid,
+            kOk,
+        };
+        Status status{ Status::kNeedMore };
+        ChannelPreamble preamble;
+        /// Bytes the preamble took. Stream data follows.
+        std::size_t length{ 0 };
+    };
 
-    /**
-     * @brief Splits control channel bytes into transaction frames
-     *
-     * @details Bytes arrive in arbitrary chunks. Next returns a frame once all of its bytes are buffered.
-     */
-    class TransactionFrameReader
+    DecodedPreamble DecodeChannelPreamble(std::span<const std::uint8_t> data);
+
+    /// QMUX frames, as QUIC frames with QUIC varints, packed in records: Size (i), Frames (..).
+    namespace qmux {
+        /// Largest record a peer accepts without a max_record_size transport parameter.
+        inline constexpr std::size_t kMaxRecordSize = 16382;
+        /// Most stream bytes one STREAM frame carries, leaving room for its type, stream id and length.
+        inline constexpr std::size_t kMaxStreamChunk = kMaxRecordSize - 17;
+
+        /// Initial stream flow control windows. Connection flow control and stream limits are not used.
+        struct TransportParameters
+        {
+            std::uint64_t max_stream_data_bidi_local{ 0 };
+            std::uint64_t max_stream_data_bidi_remote{ 0 };
+            std::uint64_t max_stream_data_uni{ 0 };
+        };
+
+        struct Stream
+        {
+            std::uint64_t stream_id{ 0 };
+            quicr::Bytes data;
+            bool fin{ false };
+        };
+
+        struct ResetStream
+        {
+            std::uint64_t stream_id{ 0 };
+            std::uint64_t error_code{ 0 };
+            std::uint64_t final_size{ 0 };
+        };
+
+        struct StopSending
+        {
+            std::uint64_t stream_id{ 0 };
+            std::uint64_t error_code{ 0 };
+        };
+
+        struct MaxStreamData
+        {
+            std::uint64_t stream_id{ 0 };
+            std::uint64_t maximum{ 0 };
+        };
+
+        struct ConnectionClose
+        {
+            std::uint64_t error_code{ 0 };
+            std::string reason;
+        };
+
+        using Frame = std::variant<TransportParameters, Stream, ResetStream, StopSending, MaxStreamData, ConnectionClose>;
+
+        quicr::Bytes EncodeFrame(const Frame& frame);
+
+        /// Packs frames into records of at most kMaxRecordSize bytes.
+        class RecordWriter
+        {
+          public:
+            /// @throws std::invalid_argument for a frame larger than a record.
+            void Add(const Frame& frame);
+            bool Empty() const noexcept { return out_.empty() && record_.empty(); }
+            /// The records added so far, which the writer then forgets.
+            quicr::Bytes Take();
+
+          private:
+            void CloseRecord();
+
+            quicr::Bytes out_;
+            quicr::Bytes record_;
+        };
+
+        /**
+         * @brief Splits control channel bytes into frames
+         *
+         * @details Bytes arrive in arbitrary chunks. Frames are returned once their whole record has arrived.
+         *      PADDING, PING, PONG, connection flow control, stream limit, BLOCKED and DATAGRAM frames are
+         *      read and dropped.
+         */
+        class RecordReader
+        {
+          public:
+            void Push(std::span<const std::uint8_t> data);
+
+            /// @throws quicr::messages::ProtocolViolationException for a malformed record or an unknown frame.
+            std::optional<Frame> Next();
+
+          private:
+            void ParseRecord(std::span<const std::uint8_t> record);
+
+            std::vector<std::uint8_t> buffer_;
+            std::size_t offset_{ 0 };
+            std::deque<Frame> frames_;
+        };
+    }
+
+    /// One MOQT control message read off a stream.
+    struct OwnedControlMessage
+    {
+        quicr::messages::ControlMessageType type;
+        quicr::Bytes payload;
+    };
+
+    /// Splits MOQT control messages, Type (vi64), Length (16), Payload, out of a stream's bytes.
+    class ControlMessageReader
     {
       public:
         void Push(std::span<const std::uint8_t> data);
-
-        /**
-         * @brief Next complete frame
-         *
-         * @throws quicr::messages::ProtocolViolationException for unknown flags or an oversized message.
-         *      Later bytes on the channel cannot be framed after that.
-         */
-        std::optional<TransactionFrame> Next();
+        std::optional<OwnedControlMessage> Next();
 
       private:
         std::vector<std::uint8_t> buffer_;
         std::size_t offset_{ 0 };
     };
+
+    /// SETUP with a MOQT_IMPLEMENTATION option.
+    quicr::Bytes EncodeSetup();
+
+    /// @throws quicr::messages::ProtocolViolationException for malformed options.
+    void DecodeSetup(quicr::BytesSpan payload);
 
     /// A control message split into its type and payload.
     struct ControlMessage
@@ -118,7 +234,7 @@ namespace laps::peering {
         std::string reason;
     };
 
-    /// Encodings match libquicr's session, so the bytes are what a MOQT peer sends on a request stream.
+    /// Encodings match libquicr's session, so the bytes are what a MOQT peer sends on a stream.
     quicr::Bytes EncodeFetch(const FetchMessage& msg);
     quicr::Bytes EncodeFetchOk(const FetchOkMessage& msg);
     quicr::Bytes EncodeRequestError(const RequestErrorMessage& msg);

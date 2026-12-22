@@ -136,13 +136,13 @@ namespace laps::peering {
         /// Open the fetch data channel and send FETCH_OK.
         bool Accept(const FetchAccepted& accepted);
 
-        /// Send REQUEST_ERROR and end the transaction.
+        /// Send REQUEST_ERROR and end the request stream.
         bool Reject(quicr::ErrorCode error_code, const std::string& reason);
 
         /// Send one object on the fetch data channel. Objects must follow the requested group order.
         bool PublishObject(const quicr::ObjectHeaders& headers, quicr::BytesSpan payload);
 
-        /// Finish the data channel and end the transaction.
+        /// Finish the data channel and end the request stream.
         bool Finish();
 
         /// True until the fetch is finished, rejected, or cancelled.
@@ -158,15 +158,10 @@ namespace laps::peering {
       private:
         friend class PeerFetchTransport;
 
-        FetchResponder(std::weak_ptr<void> transport,
-                       std::uint64_t node_id,
-                       std::uint64_t transaction_id,
-                       std::uint64_t serial,
-                       FetchRequest request);
+        FetchResponder(std::weak_ptr<void> transport, std::uint64_t node_id, std::uint64_t serial, FetchRequest request);
 
         std::weak_ptr<void> transport_;
         std::uint64_t node_id_;
-        std::uint64_t transaction_id_;
         std::uint64_t serial_;
         FetchRequest request_;
     };
@@ -174,12 +169,13 @@ namespace laps::peering {
     /**
      * @brief MOQT FETCH between relays over moq-fabric node channels
      *
-     * @details Each relay keeps at most one outbound control channel (DataType::kControlSignaling) to each
-     *      remote node. The requester sends FETCH on its channel to the origin node. The origin sends
-     *      FETCH_OK or REQUEST_ERROR on its own channel back. Frames are wrapped in transactions (see
-     *      peer_control.h). A side finishes its control channel when no transaction it has written to that
-     *      channel is still open. Each accepted fetch's objects travel on a channel of their own
-     *      (DataType::kFetchNewStream) from the origin to the requester.
+     * @details Runs one MOQT draft-18 session per remote node and role, in moqx's channel format (see
+     *      peer_control.h). This relay is the client of the session it opens to send fetches, and the server
+     *      of the session a remote relay opens to it. Each end of a session has one control channel
+     *      (DataType::kControlSignaling) with SETUP, every FETCH and its reply, and flow control. The objects
+     *      of each accepted fetch travel on a channel of their own (DataType::kFetchNewStream) from the origin.
+     *      A client session closes once it has had no fetch for Timeouts::session_idle. Sessions in another
+     *      MOQT version or scope are refused by stopping their control channel.
      */
     class PeerFetchTransport
     {
@@ -188,8 +184,10 @@ namespace laps::peering {
         {
             /// Time to wait for FETCH_OK or REQUEST_ERROR.
             std::chrono::milliseconds response{ 6000 };
-            /// Time to wait for the data channel after the origin ends the transaction before it shows up.
+            /// Time to wait for the data channel once the origin has ended its request stream.
             std::chrono::milliseconds data{ 5000 };
+            /// Time a client session stays open without a fetch. Zero closes it when its last fetch ends.
+            std::chrono::milliseconds session_idle{ 30000 };
         };
 
         /// QUIC priority of control channels. Lower values are sent first.
@@ -213,12 +211,13 @@ namespace laps::peering {
         /**
          * @brief Send FETCH to `node_id`
          *
-         * @return Transaction id, or nullopt when no control channel reaches the node. No callback runs then.
+         * @return Fetch id, or nullopt when no control channel reaches the node. No callback runs then.
+         *      Callbacks never run inside this call.
          */
         std::optional<std::uint64_t> Fetch(std::uint64_t node_id, const FetchRequest& request, FetchCallbacks callbacks);
 
         /// Abandon a fetch this relay sent. Its callbacks finish with a reset.
-        void CancelFetch(std::uint64_t node_id, std::uint64_t transaction_id);
+        void CancelFetch(std::uint64_t node_id, std::uint64_t fetch_id);
 
         /// Delegate::OnPeerChannelData. Channels of other types are stopped.
         void OnChannelData(std::uint64_t source_node_id,
@@ -233,11 +232,11 @@ namespace laps::peering {
         /// Reset every channel and drop every callback. Later calls do nothing.
         void Stop();
 
-        /// Outbound control channels currently open.
+        /// Outbound control channels currently open, one per session.
         std::size_t ControlChannelCount() const;
 
         /// Fetches this relay sent that are not over, and fetches it is answering.
-        std::size_t TransactionCount() const;
+        std::size_t FetchCount() const;
 
       private:
         struct State;
