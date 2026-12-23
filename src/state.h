@@ -92,6 +92,7 @@ namespace laps {
             uint32_t object_ttl{ 0 };
             std::optional<quicr::messages::GroupOrder> group_order;
             quicr::messages::Location start_location;
+            std::optional<std::uint64_t> end_group;
         };
 
         /**
@@ -173,6 +174,7 @@ namespace laps {
             uint8_t priority;
             std::chrono::milliseconds delivery_timeout;
             quicr::messages::Location start_location;
+            std::optional<std::uint64_t> end_group;
 
             bool operator<(const SubscribeInfo& other) const
             {

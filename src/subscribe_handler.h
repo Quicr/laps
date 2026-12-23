@@ -87,12 +87,14 @@ namespace laps {
          * @param priority              Subscriber priority
          * @param delivery_timeout      Subscriber delivery timeout
          * @param start_location        Subscriber requested start location
+         * @param end_group             Last group to deliver, or nullopt for an open-ended subscription
          */
         void AddSubscriber(std::uint64_t conn_handle,
                            std::uint64_t request_id,
                            uint8_t priority,
                            std::chrono::milliseconds delivery_timeout,
-                           quicr::messages::Location start_location);
+                           quicr::messages::Location start_location,
+                           std::optional<std::uint64_t> end_group);
 
         /**
          * @brief Remove subscriber from publish fanout
@@ -216,6 +218,15 @@ namespace laps {
                                  std::shared_ptr<const std::vector<uint8_t>> data,
                                  bool forward_to_peers = true);
 
+        /**
+         * @brief Forward the rest of a subgroup to subscribers whose stream the last object opened
+         *
+         * @details Raw subgroup bytes go only to subscribers that already sent a first object. A subscriber
+         *      whose filter starts after the subgroup's first object opens its stream later, and needs the
+         *      bytes that follow that object in the same chunk.
+         */
+        void ForwardToOpenedSubscribers(std::uint64_t group_id, std::uint64_t subgroup_id, quicr::BytesSpan remaining);
+
         void UpdateTrackedProperties(std::optional<quicr::Extensions> extensions,
                                      std::optional<quicr::Extensions> immutable_extensions);
 
@@ -253,6 +264,9 @@ namespace laps {
          * @
          */
         std::map<std::uint64_t, std::shared_ptr<PublishTrackHandler>> subscribers_;
+
+        /// Subscribers whose stream the object in ObjectReceived opened
+        std::vector<std::uint64_t> opened_subscribers_;
 
         /**
          * @brief Track fan-outs by subscribed prefix hash and downstream connection handle.

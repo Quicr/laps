@@ -81,6 +81,19 @@ namespace laps {
          * Filter related variables
          */
         quicr::messages::Location start_location_{ 0, 0 };
+        std::optional<std::uint64_t> end_group_; ///< Last group of an absolute-range subscription
+
+        /**
+         * @brief Check if an object location passes the subscriber's filter
+         *
+         * @param location              Object group and object id
+         *
+         * @return True when the location is within the start location and end group
+         */
+        bool InFilter(const quicr::messages::Location& location) const noexcept
+        {
+            return location >= start_location_ && (!end_group_.has_value() || location.group <= *end_group_);
+        }
     };
 
 } // namespace laps

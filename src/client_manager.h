@@ -230,12 +230,17 @@ namespace laps {
          *
          * @details A namespace learned from peering has no QUIC publisher on this relay. The handler
          *      is stored at connection handle 0, which is where peered object bytes are delivered.
+         *
+         * @param start_location        Subscriber start location
+         * @param end_group             Last group to deliver, or nullopt for an open-ended subscription
          */
         void EnsurePeerReceiveHandler(const quicr::FullTrackName& track_full_name,
                                       const quicr::TrackHash& th,
                                       std::uint64_t connection_handle,
                                       std::uint64_t request_id,
-                                      const quicr::SubscribeAttributes& attrs);
+                                      const quicr::SubscribeAttributes& attrs,
+                                      quicr::messages::Location start_location,
+                                      std::optional<std::uint64_t> end_group);
 
         /**
          * @brief Attach subscribers already waiting for a namespace learned from a peer
