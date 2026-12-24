@@ -160,6 +160,8 @@ namespace laps::peering {
 
             std::uint64_t serial;
             SessionKey key;
+            /// A client session runs in draft-18, a server session in its client's version.
+            std::uint64_t moqt_version{ kMoqtVersionDraft18 };
             std::optional<std::uint64_t> control_out;
             std::optional<std::uint64_t> control_in;
             qmux::RecordReader reader;
@@ -305,7 +307,7 @@ namespace laps::peering {
             auto bytes = ChannelPreamble{ .from_client = session.key.client,
                                           .control = true,
                                           .scope = session.key.scope,
-                                          .moqt_version = kMoqtVersionDraft18 }
+                                          .moqt_version = session.moqt_version }
                            .Encode();
             qmux::RecordWriter records;
             records.Add(qmux::TransportParameters{ .max_stream_data_bidi_local = kStreamWindow,
@@ -340,14 +342,15 @@ namespace laps::peering {
                                  const ChannelPreamble& preamble,
                                  Deferred& deferred)
         {
-            if (preamble.moqt_version != kMoqtVersionDraft18 || preamble.scope != kScope) {
+            if (!IsAnsweredMoqtVersion(preamble.moqt_version) || preamble.scope != kScope) {
                 SPDLOG_LOGGER_WARN(logger,
-                                   "Refusing MOQT session from node {}: version {:#x} scope {}, this relay runs "
-                                   "version {:#x} scope {}",
+                                   "Refusing MOQT session from node {}: version {:#x} scope {}, this relay answers "
+                                   "versions {:#x} and {:#x} in scope {}",
                                    moq::fabric::FormatNodeId(node_id),
                                    preamble.moqt_version,
                                    preamble.scope,
                                    kMoqtVersionDraft18,
+                                   kMoqtVersionDraft22,
                                    kScope);
                 channels.CloseNodeChannel(channel_id, false);
                 return;
@@ -359,14 +362,18 @@ namespace laps::peering {
             }
 
             auto& session = sessions.try_emplace(key, next_serial++, key).first->second;
+            session.moqt_version = preamble.moqt_version;
             session.control_in = channel_id;
             routes[channel_id] = Route{ key, session.serial, RouteKind::kControlIn, 0 };
             if (!StartSessionLocked(session)) {
                 EndSessionLocked(key, session.serial, false, "Cannot open control channel", deferred);
                 return;
             }
-            SPDLOG_LOGGER_DEBUG(
-              logger, "Accepted MOQT session {} from node {}", session.serial, moq::fabric::FormatNodeId(node_id));
+            SPDLOG_LOGGER_DEBUG(logger,
+                                "Accepted MOQT session {} from node {} in version {:#x}",
+                                session.serial,
+                                moq::fabric::FormatNodeId(node_id),
+                                session.moqt_version);
         }
 
         /**
@@ -742,7 +749,7 @@ namespace laps::peering {
                 return refuse("no session");
             }
             auto& session = it->second;
-            if (preamble.moqt_version != kMoqtVersionDraft18) {
+            if (preamble.moqt_version != session.moqt_version) {
                 return refuse("MOQT version differs from its session's");
             }
 
@@ -1346,7 +1353,7 @@ namespace laps::peering {
                 if (message->type != ControlMessageType::kFetch) {
                     throw ProtocolViolationException("Request stream does not start with FETCH");
                 }
-                fetch = DecodeFetch(message->payload);
+                fetch = DecodeFetch(message->payload, session.moqt_version);
                 if ((fetch.request_id & 1) != 0) {
                     throw ProtocolViolationException("FETCH request id has the server's parity");
                 }
@@ -1454,7 +1461,7 @@ namespace laps::peering {
             const auto preamble = ChannelPreamble{ .from_client = false,
                                                    .control = false,
                                                    .scope = response.key.scope,
-                                                   .moqt_version = kMoqtVersionDraft18,
+                                                   .moqt_version = session->moqt_version,
                                                    .stream_id = data_stream }
                                     .Encode();
             if (channels.SendToNodeChannel(created.channel_id, Share(quicr::Bytes(preamble))) != NodeChannelStatus::kOk) {
@@ -1473,9 +1480,19 @@ namespace laps::peering {
             stream.pending = response.writer->Header();
             routes[created.channel_id] = Route{ response.key, response.session, RouteKind::kStreamOut, data_stream };
 
-            const FetchOkMessage ok{ .end_of_track = accepted.end_of_track,
-                                     .end_location = accepted.largest_location,
-                                     .publisher_group_order = accepted.publisher_group_order };
+            // Draft-22: the requested end, unless the largest object comes first. The last object of a whole
+            // end group is not known here, so that end stays the largest object.
+            FetchOkMessage ok{ .end_of_track = accepted.end_of_track,
+                               .end_location = accepted.largest_location,
+                               .publisher_group_order = accepted.publisher_group_order };
+            if (const auto& end = response.request.end;
+                session->moqt_version == kMoqtVersionDraft22 && end.object.has_value()) {
+                const quicr::messages::Location requested_end{ end.group, *end.object };
+                if (requested_end < ok.end_location) {
+                    ok.end_location = requested_end;
+                    ok.end_of_track = false;
+                }
+            }
             const auto encoded = EncodeFetchOk(ok);
             if (const auto stream_it = session->streams.find(response.stream_id); stream_it != session->streams.end()) {
                 auto& pending = stream_it->second.pending;

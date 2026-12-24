@@ -169,13 +169,14 @@ namespace laps::peering {
     /**
      * @brief MOQT FETCH between relays over moq-fabric node channels
      *
-     * @details Runs one MOQT draft-18 session per remote node and role, in moqx's channel format (see
-     *      peer_control.h). This relay is the client of the session it opens to send fetches, and the server
-     *      of the session a remote relay opens to it. Each end of a session has one control channel
-     *      (DataType::kControlSignaling) with SETUP, every FETCH and its reply, and flow control. The objects
-     *      of each accepted fetch travel on a channel of their own (DataType::kFetchNewStream) from the origin.
-     *      A client session closes once it has had no fetch for Timeouts::session_idle. Sessions in another
-     *      MOQT version or scope are refused by stopping their control channel.
+     * @details Runs one MOQT session per remote node and role, in moqx's channel format (see
+     *      peer_control.h). This relay is the client of the session it opens to send fetches, in draft-18, and
+     *      the server of the session a remote relay opens to it, in draft-18 or draft-22. Each end of a session
+     *      has one control channel (DataType::kControlSignaling) with SETUP, every FETCH and its reply, and flow
+     *      control. The objects of each accepted fetch travel on a channel of their own
+     *      (DataType::kFetchNewStream) from the origin. A client session closes once it has had no fetch for
+     *      Timeouts::session_idle. Sessions in another MOQT version or scope are refused by stopping their
+     *      control channel.
      */
     class PeerFetchTransport
     {
