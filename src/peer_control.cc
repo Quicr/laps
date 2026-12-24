@@ -6,6 +6,7 @@
 #include <quicr/messages/message.h>
 #include <quicr/messages/parameters.h>
 
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -36,6 +37,123 @@ namespace laps::peering {
             if (!payload.empty()) {
                 throw ProtocolViolationException(message);
             }
+        }
+
+        /// Draft-22 Message Parameters a FETCH may carry.
+        namespace fetch_parameter {
+            constexpr std::uint64_t kAuthorizationToken = 0x03;
+            constexpr std::uint64_t kFillTimeout = 0x0A;
+            constexpr std::uint64_t kSubscriberPriority = 0x20;
+            constexpr std::uint64_t kLocationFilter = 0x21;
+            constexpr std::uint64_t kGroupOrder = 0x22;
+            constexpr std::uint64_t kSubgroupFilter = 0x25;
+            constexpr std::uint64_t kObjectPropertyFilter = 0x28;
+            constexpr std::uint64_t kIncludeProperties = 0x35;
+        }
+
+        namespace location_filter {
+            constexpr std::uint64_t kNone = 0x00;
+            constexpr std::uint64_t kRelativeStart = 0x01;
+            constexpr std::uint64_t kAbsoluteStart = 0x02;
+            constexpr std::uint64_t kAbsoluteStartGroupEnd = 0x03;
+            constexpr std::uint64_t kAbsoluteRange = 0x04;
+            constexpr std::uint64_t kNextObject = 0x05;
+        }
+
+        /// LOCATION_FILTER value: Location Filter Type, then the fields the type carries.
+        void DecodeLocationFilter(quicr::BytesSpan& payload, FetchMessage& msg)
+        {
+            const auto type = Message::ParseField<std::uint64_t>(payload);
+            switch (type) {
+                case location_filter::kNone:
+                    return;
+                case location_filter::kAbsoluteStart:
+                case location_filter::kAbsoluteStartGroupEnd:
+                case location_filter::kAbsoluteRange:
+                    break;
+                case location_filter::kRelativeStart:
+                case location_filter::kNextObject:
+                    throw ProtocolViolationException(
+                      "Location filters relative to the largest object are not served between relays");
+                default:
+                    throw ProtocolViolationException("Unknown location filter type");
+            }
+
+            msg.start.group = Message::ParseField<std::uint64_t>(payload);
+            msg.start.object = Message::ParseField<std::uint64_t>(payload);
+            if (type == location_filter::kAbsoluteStart) {
+                return;
+            }
+            const auto end_group_delta = Message::ParseField<std::uint64_t>(payload);
+            if (end_group_delta > std::numeric_limits<std::uint64_t>::max() - msg.start.group) {
+                throw ProtocolViolationException("Location filter end group exceeds 2^64-1");
+            }
+            msg.end.group = msg.start.group + end_group_delta;
+            msg.end.object = std::nullopt;
+            if (type == location_filter::kAbsoluteRange) {
+                msg.end.object = Message::ParseField<std::uint64_t>(payload);
+            }
+        }
+
+        FetchMessage DecodeFetchDraft22(quicr::BytesSpan payload)
+        {
+            FetchMessage msg;
+            msg.request_id = Message::ParseField<std::uint64_t>(payload);
+            msg.track_full_name.name_space = Message::ParseField<quicr::TrackNamespace>(payload);
+            msg.track_full_name.name = Message::ParseField<quicr::Bytes>(payload);
+            msg.end = { .group = FetchMessage::kOpenEndGroup, .object = std::nullopt };
+
+            // Types ascend, each a delta from the one before, so a zero delta after the first repeats a type.
+            const auto count = Message::ParseField<std::uint64_t>(payload);
+            std::uint64_t type = 0;
+            for (std::uint64_t i = 0; i < count; ++i) {
+                const auto delta = Message::ParseField<std::uint64_t>(payload);
+                if (delta > std::numeric_limits<std::uint64_t>::max() - type) {
+                    throw ProtocolViolationException("Parameter type exceeds 2^64-1");
+                }
+                type += delta;
+                if (i > 0 && delta == 0 && type != fetch_parameter::kAuthorizationToken) {
+                    throw ProtocolViolationException("FETCH repeats a parameter");
+                }
+
+                switch (type) {
+                    case fetch_parameter::kSubscriberPriority:
+                        msg.priority = Message::ParseField<std::uint8_t>(payload);
+                        break;
+                    case fetch_parameter::kGroupOrder: {
+                        const auto order = Message::ParseField<std::uint8_t>(payload);
+                        if (order != static_cast<std::uint8_t>(quicr::messages::GroupOrder::kAscending) &&
+                            order != static_cast<std::uint8_t>(quicr::messages::GroupOrder::kDescending)) {
+                            throw ProtocolViolationException("GROUP_ORDER parameter must be Ascending or Descending");
+                        }
+                        msg.group_order = static_cast<quicr::messages::GroupOrder>(order);
+                        break;
+                    }
+                    case fetch_parameter::kLocationFilter:
+                        DecodeLocationFilter(payload, msg);
+                        break;
+                    case fetch_parameter::kAuthorizationToken:
+                        // Peers are trusted.
+                        static_cast<void>(Message::ParseField<quicr::Bytes>(payload));
+                        break;
+                    case fetch_parameter::kFillTimeout:
+                        static_cast<void>(Message::ParseField<std::uint64_t>(payload));
+                        break;
+                    case fetch_parameter::kIncludeProperties:
+                        if (Message::ParseField<std::uint8_t>(payload) > 1) {
+                            throw ProtocolViolationException("INCLUDE_PROPERTIES parameter must be 0 or 1");
+                        }
+                        break;
+                    default:
+                        if (type >= fetch_parameter::kSubgroupFilter &&
+                            type <= fetch_parameter::kObjectPropertyFilter) {
+                            throw ProtocolViolationException("Range filters are not served between relays");
+                        }
+                        throw ProtocolViolationException("FETCH carries a parameter draft-22 does not allow in it");
+                }
+            }
+            ExpectConsumed(payload, "FETCH has trailing bytes");
+            return msg;
         }
     }
 
@@ -586,8 +704,12 @@ namespace laps::peering {
         return *built.ToBytes();
     }
 
-    FetchMessage DecodeFetch(quicr::BytesSpan payload)
+    FetchMessage DecodeFetch(quicr::BytesSpan payload, std::uint64_t moqt_version)
     {
+        if (moqt_version == kMoqtVersionDraft22) {
+            return DecodeFetchDraft22(payload);
+        }
+
         FetchMessage msg;
         msg.request_id = Message::ParseField<std::uint64_t>(payload);
 

@@ -63,6 +63,7 @@ namespace {
                 return fabric_.Close(node_id_, channel_id, reset);
             }
 
+            /// Null for a node a test drives by hand. What is sent to it is kept in the channel's bytes.
             PeerFetchTransport* transport{ nullptr };
 
           private:
@@ -191,11 +192,11 @@ namespace {
             const bool held = hold_.has_value() && hold_->first == source && hold_->second == channel.type;
             (held ? held_ : events_).push_back([this, channel_id, is_new, data = std::move(data)] {
                 const auto& channel = channels_.at(channel_id);
-                if (channel.closed && channel.destination_stopped) {
+                auto* transport = nodes_.at(channel.destination)->transport;
+                if ((channel.closed && channel.destination_stopped) || transport == nullptr) {
                     return;
                 }
-                nodes_.at(channel.destination)
-                  ->transport->OnChannelData(channel.source, channel_id, channel.type, is_new, data);
+                transport->OnChannelData(channel.source, channel_id, channel.type, is_new, data);
             });
             return NodeChannelStatus::kOk;
         }
@@ -221,7 +222,9 @@ namespace {
         void Notify(std::uint64_t node_id, std::uint64_t channel_id, bool reset)
         {
             events_.push_back([this, node_id, channel_id, reset] {
-                nodes_.at(node_id)->transport->OnChannelClosed(node_id, channel_id, reset);
+                if (auto* transport = nodes_.at(node_id)->transport) {
+                    transport->OnChannelClosed(node_id, channel_id, reset);
+                }
             });
         }
 
@@ -576,6 +579,111 @@ TEST_CASE("draft-18 control messages round trip")
         CHECK(decoded.error_code == quicr::ErrorCode::kDoesNotExist);
         CHECK(decoded.reason == "no such track");
     }
+}
+
+namespace {
+    /// A draft-22 FETCH for TestTrack with request id 2, then the parameter bytes, count first.
+    quicr::Bytes Draft22Fetch(std::initializer_list<int> parameters)
+    {
+        auto payload =
+          Hex({ 0x02, 0x02, 0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0x04, 'c', 'h', 'a', 't', 0x03, 'm', 's', 'g' });
+        const auto tail = Hex(parameters);
+        payload.insert(payload.end(), tail.begin(), tail.end());
+        auto message = Hex({ 0x16, 0x00, static_cast<int>(payload.size()) });
+        message.insert(message.end(), payload.begin(), payload.end());
+        return message;
+    }
+
+    FetchMessage DecodeDraft22Fetch(const quicr::Bytes& message)
+    {
+        const auto split = SplitControlMessage(message);
+        REQUIRE(split.type == quicr::messages::ControlMessageType::kFetch);
+        return DecodeFetch(split.payload, kMoqtVersionDraft22);
+    }
+
+    /// Encoded by aiomoqt in draft-22: request id 42, priority 9, descending, objects {3, 4} to {5, 6}.
+    const quicr::Bytes kDraft22RangeFetch =
+      Hex({ 0x16, 0x00, 0x1E, 0x2A, 0x02, 0x07, 0x65, 0x78, 0x61, 0x6D, 0x70, 0x6C, 0x65, 0x04, 0x63, 0x68, 0x61,
+            0x74, 0x03, 0x6D, 0x73, 0x67, 0x03, 0x20, 0x09, 0x01, 0x04, 0x03, 0x04, 0x02, 0x06, 0x01, 0x02 });
+}
+
+TEST_CASE("draft-22 FETCH location filters")
+{
+    SUBCASE("absolute range, with priority and group order")
+    {
+        const auto fetch = DecodeDraft22Fetch(kDraft22RangeFetch);
+        CHECK(fetch.request_id == 42);
+        CHECK(fetch.track_full_name.name_space == TestTrack().name_space);
+        CHECK(fetch.track_full_name.name == TestTrack().name);
+        CHECK(fetch.start == quicr::messages::Location{ 3, 4 });
+        CHECK(fetch.end.group == 5);
+        CHECK(fetch.end.object == 6);
+        CHECK(fetch.priority == 9);
+        CHECK(fetch.group_order == quicr::messages::GroupOrder::kDescending);
+    }
+
+    SUBCASE("absolute start to the end of a group")
+    {
+        // Encoded by aiomoqt: request id 0, priority 128, ascending, group 1 object 0 through group 2.
+        const auto fetch = DecodeDraft22Fetch(
+          Hex({ 0x16, 0x00, 0x1D, 0x00, 0x02, 0x07, 0x65, 0x78, 0x61, 0x6D, 0x70, 0x6C, 0x65, 0x04, 0x63, 0x68,
+                0x61, 0x74, 0x03, 0x6D, 0x73, 0x67, 0x03, 0x20, 0x80, 0x01, 0x03, 0x01, 0x00, 0x01, 0x01, 0x01 }));
+        CHECK(fetch.request_id == 0);
+        CHECK(fetch.start == quicr::messages::Location{ 1, 0 });
+        CHECK(fetch.end.group == 2);
+        CHECK_FALSE(fetch.end.object.has_value());
+        CHECK(fetch.priority == 128);
+        CHECK(fetch.group_order == quicr::messages::GroupOrder::kAscending);
+    }
+
+    SUBCASE("absolute start without an end")
+    {
+        // Encoded by aiomoqt: request id 2, from group 7 object 1, no other parameters.
+        const auto fetch =
+          DecodeDraft22Fetch(Hex({ 0x16, 0x00, 0x18, 0x02, 0x02, 0x07, 0x65, 0x78, 0x61, 0x6D, 0x70, 0x6C, 0x65, 0x04,
+                                   0x63, 0x68, 0x61, 0x74, 0x03, 0x6D, 0x73, 0x67, 0x01, 0x21, 0x02, 0x07, 0x01 }));
+        CHECK(fetch.start == quicr::messages::Location{ 7, 1 });
+        CHECK(fetch.end.group == FetchMessage::kOpenEndGroup);
+        CHECK_FALSE(fetch.end.object.has_value());
+        CHECK(fetch.priority == 128);
+        CHECK_FALSE(fetch.group_order.has_value());
+    }
+
+    SUBCASE("no filter")
+    {
+        for (const auto& message : { Draft22Fetch({ 0x00 }), Draft22Fetch({ 0x01, 0x21, 0x00 }) }) {
+            const auto fetch = DecodeDraft22Fetch(message);
+            CHECK(fetch.start == quicr::messages::Location{ 0, 0 });
+            CHECK(fetch.end.group == FetchMessage::kOpenEndGroup);
+            CHECK_FALSE(fetch.end.object.has_value());
+        }
+    }
+
+    SUBCASE("authorization token, fill timeout and include properties are read and left unused")
+    {
+        const auto fetch = DecodeDraft22Fetch(
+          Draft22Fetch({ 0x04, 0x03, 0x02, 0xAA, 0xBB, 0x07, 0x05, 0x17, 0x04, 0x01, 0x00, 0x00, 0x03, 0x14, 0x01 }));
+        CHECK(fetch.start == quicr::messages::Location{ 1, 0 });
+        CHECK(fetch.end.group == 1);
+        CHECK(fetch.end.object == 3);
+    }
+}
+
+TEST_CASE("draft-22 FETCH that relays do not serve, or that is malformed, is refused")
+{
+    using quicr::messages::ProtocolViolationException;
+    // Relative start, Next Object, an unknown filter type, SUBGROUP_FILTER, and FORWARD, which FETCH does not take.
+    CHECK_THROWS_AS(DecodeDraft22Fetch(Draft22Fetch({ 0x01, 0x21, 0x01, 0x02 })), ProtocolViolationException);
+    CHECK_THROWS_AS(DecodeDraft22Fetch(Draft22Fetch({ 0x01, 0x21, 0x05 })), ProtocolViolationException);
+    CHECK_THROWS_AS(DecodeDraft22Fetch(Draft22Fetch({ 0x01, 0x21, 0x06 })), ProtocolViolationException);
+    CHECK_THROWS_AS(DecodeDraft22Fetch(Draft22Fetch({ 0x01, 0x25, 0x01, 0x00 })), ProtocolViolationException);
+    CHECK_THROWS_AS(DecodeDraft22Fetch(Draft22Fetch({ 0x01, 0x10, 0x01 })), ProtocolViolationException);
+    // A repeated priority, a group order out of range, and trailing bytes.
+    CHECK_THROWS_AS(DecodeDraft22Fetch(Draft22Fetch({ 0x02, 0x20, 0x01, 0x00, 0x02 })), ProtocolViolationException);
+    CHECK_THROWS_AS(DecodeDraft22Fetch(Draft22Fetch({ 0x01, 0x22, 0x03 })), ProtocolViolationException);
+    CHECK_THROWS_AS(DecodeDraft22Fetch(Draft22Fetch({ 0x00, 0x00 })), ProtocolViolationException);
+    // A filter cut short.
+    CHECK_THROWS(DecodeDraft22Fetch(Draft22Fetch({ 0x01, 0x21, 0x04, 0x01 })));
 }
 
 TEST_CASE("fetch data stream round trip")
@@ -943,7 +1051,7 @@ TEST_CASE("channels without a valid preamble are stopped")
 
 TEST_CASE("sessions in another MOQT version or scope are refused")
 {
-    for (const auto& [version, scope] : { std::pair<std::uint64_t, std::uint64_t>{ 0xff000016, 0 },
+    for (const auto& [version, scope] : { std::pair<std::uint64_t, std::uint64_t>{ 0xff000014, 0 },
                                           std::pair<std::uint64_t, std::uint64_t>{ kMoqtVersionDraft18, 1 } }) {
         Pair pair;
         const auto created = pair.requester_node.CreateNodeChannel(Pair::kOrigin, DataType::kControlSignaling, 0);
@@ -962,6 +1070,98 @@ TEST_CASE("sessions in another MOQT version or scope are refused")
         CHECK(pair.origin.ControlChannelCount() == 0);
         CHECK(pair.fabric.ChannelsCreated(DataType::kControlSignaling) == 1);
     }
+}
+
+TEST_CASE("a draft-22 session is answered in draft-22")
+{
+    // The client is a node the test drives by hand, as moqx opens its sessions in draft-22.
+    constexpr std::uint64_t kClient = 0x3333;
+    Pair pair;
+    std::shared_ptr<FetchResponder> responder;
+    pair.origin.SetFetchHandler([&](std::shared_ptr<FetchResponder> r) { responder = std::move(r); });
+
+    auto& client = pair.fabric.AddNode(kClient);
+    const auto control = client.CreateNodeChannel(Pair::kOrigin, DataType::kControlSignaling, 0);
+    REQUIRE(control.status == NodeChannelStatus::kOk);
+    auto bytes = ChannelPreamble{ .from_client = true, .control = true, .moqt_version = kMoqtVersionDraft22 }.Encode();
+    auto fetch = kDraft22RangeFetch;
+    fetch[3] = 0x00; // The client's first request id
+    qmux::RecordWriter records;
+    records.Add(qmux::TransportParameters{
+      .max_stream_data_bidi_local = 1 << 20, .max_stream_data_bidi_remote = 1 << 20, .max_stream_data_uni = 1 << 20 });
+    records.Add(qmux::Stream{ 2, EncodeSetup(), false });
+    records.Add(qmux::Stream{ 0, fetch, false });
+    const auto frames = records.Take();
+    bytes.insert(bytes.end(), frames.begin(), frames.end());
+    REQUIRE(client.SendToNodeChannel(control.channel_id, Share(std::move(bytes))) == NodeChannelStatus::kOk);
+    pair.fabric.Pump();
+
+    REQUIRE(responder);
+    CHECK(responder->RequesterNodeId() == kClient);
+    CHECK(responder->Request().start == quicr::messages::Location{ 3, 4 });
+    CHECK(responder->Request().end.group == 5);
+    CHECK(responder->Request().end.object == 6);
+    CHECK(responder->Request().priority == 9);
+    CHECK(responder->Request().group_order == quicr::messages::GroupOrder::kDescending);
+
+    // The largest object is past the requested end, so FETCH_OK ends at the requested end.
+    REQUIRE(responder->Accept({ .largest_location = { 9, 2 },
+                                .publisher_group_order = quicr::messages::GroupOrder::kDescending,
+                                .end_of_track = true }));
+    const auto payload = Payload("object");
+    for (const auto& [group, object] :
+         std::vector<std::pair<std::uint64_t, std::uint64_t>>{ { 5, 0 }, { 5, 6 }, { 4, 0 }, { 3, 4 } }) {
+        CHECK(responder->PublishObject(Object(group, object, payload.size()), payload));
+    }
+    CHECK(responder->Finish());
+    pair.fabric.Pump();
+
+    const auto origin_control = pair.fabric.Channels(Pair::kOrigin, DataType::kControlSignaling);
+    REQUIRE(origin_control.size() == 1);
+    const auto& control_bytes = pair.fabric.Get(origin_control[0]).bytes;
+    const auto preamble = DecodeChannelPreamble(control_bytes);
+    REQUIRE(preamble.status == DecodedPreamble::Status::kOk);
+    CHECK(preamble.preamble.moqt_version == kMoqtVersionDraft22);
+    quicr::Bytes reply;
+    for (const auto& frame : ControlFrames(control_bytes)) {
+        if (const auto* stream = std::get_if<qmux::Stream>(&frame); stream != nullptr && stream->stream_id == 0) {
+            reply.insert(reply.end(), stream->data.begin(), stream->data.end());
+        }
+    }
+    const auto ok = SplitControlMessage(reply);
+    REQUIRE(ok.type == quicr::messages::ControlMessageType::kFetchOk);
+    const auto decoded = DecodeFetchOk(ok.payload);
+    CHECK(decoded.end_location == quicr::messages::Location{ 5, 6 });
+    CHECK_FALSE(decoded.end_of_track);
+
+    const auto data = pair.fabric.Channels(Pair::kOrigin, DataType::kFetchNewStream);
+    REQUIRE(data.size() == 1);
+    const auto& data_bytes = pair.fabric.Get(data[0]).bytes;
+    const auto data_preamble = DecodeChannelPreamble(data_bytes);
+    REQUIRE(data_preamble.status == DecodedPreamble::Status::kOk);
+    CHECK(data_preamble.preamble.moqt_version == kMoqtVersionDraft22);
+    CHECK(data_preamble.preamble.stream_id == 7);
+
+    FetchStreamReader reader;
+    reader.Push(std::span(data_bytes).subspan(data_preamble.length));
+    CHECK(reader.RequestId() == 0);
+    reader.SetGroupOrder(quicr::messages::GroupOrder::kDescending);
+    std::vector<quicr::messages::Location> objects;
+    while (auto object = reader.Next()) {
+        objects.push_back({ object->headers.group_id, object->headers.object_id });
+    }
+    CHECK(objects == std::vector<quicr::messages::Location>{ { 5, 0 }, { 5, 6 }, { 4, 0 }, { 3, 4 } });
+
+    // Its other channels must be in the session's version.
+    const auto stream = client.CreateNodeChannel(Pair::kOrigin, DataType::kFetchNewStream, 0);
+    REQUIRE(stream.status == NodeChannelStatus::kOk);
+    REQUIRE(
+      client.SendToNodeChannel(
+        stream.channel_id,
+        Share(ChannelPreamble{ .from_client = true, .moqt_version = kMoqtVersionDraft18, .stream_id = 6 }.Encode())) ==
+      NodeChannelStatus::kOk);
+    pair.fabric.Pump();
+    CHECK(pair.fabric.Get(stream.channel_id).closed);
 }
 
 TEST_CASE("requester session bytes follow moqx's channel format")

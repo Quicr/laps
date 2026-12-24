@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -23,12 +24,20 @@
  * @details The format is moqx's: every channel opens with a ChannelPreamble. Each end of a session has one
  *      control channel that carries QMUX records: transport parameters, flow control, and the STREAM frames
  *      of every bidirectional stream and of its MOQT control stream. Every other unidirectional stream has a
- *      channel of its own. LAPS runs the sessions in MOQT draft-18. See docs/peering-fetch.md.
+ *      channel of its own. LAPS opens sessions in MOQT draft-18, and answers sessions in draft-18 or
+ *      draft-22. See docs/peering-fetch.md.
  */
 namespace laps::peering {
 
-    /// MOQT version of the sessions LAPS opens and answers.
+    /// MOQT version of the sessions LAPS opens.
     inline constexpr std::uint64_t kMoqtVersionDraft18 = 0xff000012;
+    /// MOQT version LAPS also answers, as moqx opens its sessions in it.
+    inline constexpr std::uint64_t kMoqtVersionDraft22 = 0xff000016;
+
+    constexpr bool IsAnsweredMoqtVersion(std::uint64_t version) noexcept
+    {
+        return version == kMoqtVersionDraft18 || version == kMoqtVersionDraft22;
+    }
 
     /// WebTransport stream numbering: bit 0 is set for a server-initiated stream, bit 1 for a unidirectional one.
     constexpr bool IsServerStream(std::uint64_t stream_id) noexcept
@@ -203,7 +212,7 @@ namespace laps::peering {
     };
 
     /**
-     * @brief Split a draft-18 control message into type and payload
+     * @brief Split a control message into type and payload
      *
      * @throws quicr::messages::ProtocolViolationException when the length does not match the bytes.
      */
@@ -212,6 +221,9 @@ namespace laps::peering {
     /// Standalone FETCH. LAPS resolves joining fetches to a range before sending upstream.
     struct FetchMessage
     {
+        /// End group of a draft-22 FETCH without an end, which runs to the largest object.
+        static constexpr std::uint64_t kOpenEndGroup = std::numeric_limits<std::uint64_t>::max();
+
         std::uint64_t request_id{ 0 };
         quicr::FullTrackName track_full_name;
         quicr::messages::Location start;
@@ -223,6 +235,7 @@ namespace laps::peering {
     struct FetchOkMessage
     {
         bool end_of_track{ false };
+        /// The last object the response covers, written as is in draft-18 and draft-22.
         quicr::messages::Location end_location;
         quicr::messages::GroupOrder publisher_group_order{ quicr::messages::GroupOrder::kAscending };
     };
@@ -234,7 +247,11 @@ namespace laps::peering {
         std::string reason;
     };
 
-    /// Encodings match libquicr's session, so the bytes are what a MOQT peer sends on a stream.
+    /**
+     * @brief Draft-18 encodings, matching libquicr's session
+     *
+     * @details FETCH_OK and REQUEST_ERROR are the same in draft-22.
+     */
     quicr::Bytes EncodeFetch(const FetchMessage& msg);
     quicr::Bytes EncodeFetchOk(const FetchOkMessage& msg);
     quicr::Bytes EncodeRequestError(const RequestErrorMessage& msg);
@@ -242,10 +259,12 @@ namespace laps::peering {
     /**
      * @brief Decode a FETCH payload
      *
-     * @throws quicr::messages::ProtocolViolationException for a joining fetch, which needs subscribe state
-     *      on the sending relay, and for malformed bytes.
+     * @details A draft-22 FETCH carries its range in a LOCATION_FILTER parameter, with an inclusive end.
+     * @throws quicr::messages::ProtocolViolationException for malformed bytes, and for what relays do not
+     *      serve each other: a draft-18 joining fetch, which needs subscribe state on the sending relay, and
+     *      draft-22 range filters and location filters relative to the largest object.
      */
-    FetchMessage DecodeFetch(quicr::BytesSpan payload);
+    FetchMessage DecodeFetch(quicr::BytesSpan payload, std::uint64_t moqt_version = kMoqtVersionDraft18);
     FetchOkMessage DecodeFetchOk(quicr::BytesSpan payload);
     RequestErrorMessage DecodeRequestError(quicr::BytesSpan payload);
 

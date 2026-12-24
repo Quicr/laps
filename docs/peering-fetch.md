@@ -2,8 +2,8 @@
 
 When a client FETCH cannot be answered from the relay's cache or from a publisher connected to the
 relay, the relay sends the FETCH to the relay that originates the track. The two relays run a MOQT
-draft-18 session over moq-fabric node channels, in the channel format moqx uses, so LAPS and moqx relays
-can fetch from each other.
+session over moq-fabric node channels, in the channel format moqx uses, so LAPS and moqx relays can
+fetch from each other.
 
 The origin relay is found with `PeerManager::OriginNodes()`: the nodes announcing the track, or else
 the nodes announcing the longest namespace that covers it. The requesting relay tries them in order
@@ -50,8 +50,10 @@ Stream ID is present only on a stream channel. The integers are QUIC variable-le
 unknown version or flag stops the channel.
 
 A client's control channel opens the session. The server opens its own control channel back. LAPS
-runs sessions in draft-18 and scope 0. A session in another MOQT version or scope is refused: the
-server stops the client's control channel, and the client's request fails.
+opens sessions in draft-18, and answers sessions in draft-18 or draft-22, the version moqx opens them
+in. A server answers in its client's version, and every channel of the session carries it. Sessions
+run in scope 0. A session in another MOQT version or scope is refused: the server stops the client's
+control channel, and the client's request fails.
 
 ## Control channel
 
@@ -77,12 +79,21 @@ Other QUIC frames are read and dropped. DATAGRAM is not used.
    resolved to a range on the requesting relay first.
 3. The server answers on the request stream with FETCH_OK, or with REQUEST_ERROR and FIN.
 4. After FETCH_OK, the server opens a unidirectional stream on a channel of its own. It carries a
-   draft-18 FETCH stream: FETCH_HEADER with the Request ID, then the fetch objects. Finishing the
+   FETCH stream: FETCH_HEADER with the Request ID, then the fetch objects. Finishing the
    channel finishes the stream and ends the fetch. The server then finishes its half of the request
    stream, and so does the client.
 
 The request stream and the data channel are separate, so the client matches the data channel to its
 fetch by the FETCH_HEADER Request ID. Objects that arrive before FETCH_OK are held until it.
+
+A draft-22 FETCH carries its range in a LOCATION_FILTER parameter, with an inclusive end. LAPS serves
+the absolute forms: a start alone, which runs to the largest object, a start and an end group, and a
+start and an end object. No filter fetches the whole track. A filter relative to the largest object
+(Relative Start, Next Object) and the range filters (SUBGROUP_FILTER through OBJECT_PROPERTY_FILTER)
+are refused with REQUEST_ERROR NOT_SUPPORTED. AUTHORIZATION_TOKEN, FILL_TIMEOUT and INCLUDE_PROPERTIES
+are read and not used. FETCH_OK, REQUEST_ERROR, SETUP and the FETCH stream are encoded as in draft-18.
+FETCH_OK ends at the requested end object when the largest object is past it, and otherwise at the
+largest object.
 
 Either side cancels by resetting its half of the request stream and sending STOP_SENDING for the other
 half. The server then resets the data channel. The client can also stop the data channel.
@@ -97,8 +108,8 @@ stream, the requester waits 5 seconds for the data channel before resetting the 
 
 ## Code
 
-- `src/peer_control.h`: channel preamble, QMUX frames and records, and the draft-18 SETUP, FETCH,
-  FETCH_OK, REQUEST_ERROR, and fetch stream encodings
+- `src/peer_control.h`: channel preamble, QMUX frames and records, and the SETUP, FETCH, FETCH_OK,
+  REQUEST_ERROR, and fetch stream encodings
 - `src/peer_fetch.h`: `PeerFetchTransport`, which runs the sessions, streams and channels
 - `ClientManager::FetchFromPeer`: requesting relay
 - `ClientManager::AnswerPeerFetch`: origin relay
