@@ -36,7 +36,14 @@ include(CPM)
 configure_file( version_config.h.in ${CMAKE_BINARY_DIR}/generated/version_config.h )
 include_directories( ${CMAKE_BINARY_DIR}/generated/ ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
-add_compile_options(-fno-omit-frame-pointer -mno-omit-leaf-frame-pointer)
+add_compile_options(-fno-omit-frame-pointer)
+
+# Not every target has this flag (GCC for MIPS rejects it, for example).
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag(-mno-omit-leaf-frame-pointer LAPS_HAS_NO_OMIT_LEAF_FRAME_POINTER)
+if(LAPS_HAS_NO_OMIT_LEAF_FRAME_POINTER)
+    add_compile_options(-mno-omit-leaf-frame-pointer)
+endif()
 
 ###
 ### Global Config

@@ -105,6 +105,13 @@ image-pi: docker-prep
 	@docker rm -f laps-relay-pi
 
 
+## image-openwrt-mt7621: Create static OpenWrt MT7621 (GL.iNet Mango 2) binary in build-openwrt-mt7621/
+image-openwrt-mt7621: docker-prep
+	@docker buildx build --progress=plain \
+			--platform linux/amd64 --build-arg BUILD_JOBS=${BUILD_JOBS} \
+			--output type=local,dest=build-openwrt-mt7621 \
+			-f openwrt.Dockerfile .
+
 ## image-arm64: Create ARM64 docker image
 image-arm64: docker-prep
 	@docker buildx build --progress=plain \
