@@ -121,6 +121,8 @@ The last octet of the version should be incremented on any change, unless it's t
 
 ## Build
 
+See [docs/installing.md](docs/installing.md) for how to build and install laps on specific devices, such as the GL.iNet Mango 2 router.
+
 > **MacOS** command line tools are required. If you get errors on a Mac, run the below.
 ```
 xcode-select --install
