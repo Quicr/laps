@@ -112,6 +112,13 @@ image-openwrt-mt7621: docker-prep
 			--output type=local,dest=build-openwrt-mt7621 \
 			-f openwrt.Dockerfile .
 
+## image-openwrt-arm64: Create static OpenWrt ARM64 (GL.iNet Slate 7 Pro) binary in build-openwrt-arm64/
+image-openwrt-arm64: docker-prep
+	@docker buildx build --progress=plain \
+			--platform linux/arm64 --build-arg BUILD_JOBS=${BUILD_JOBS} \
+			--output type=local,dest=build-openwrt-arm64 \
+			-f openwrt-arm64.Dockerfile .
+
 ## image-arm64: Create ARM64 docker image
 image-arm64: docker-prep
 	@docker buildx build --progress=plain \

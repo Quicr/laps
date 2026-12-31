@@ -2,7 +2,9 @@
 #
 # Install or update laps on an OpenWrt router over SSH.
 #
-# Build the binary first with: make image-openwrt-mt7621
+# Build the binary for your router first:
+#   GL.iNet Mango 2      make image-openwrt-mt7621
+#   GL.iNet Slate 7 Pro  make image-openwrt-arm64
 #
 # usage: install-openwrt.sh root@<router> [ssh options...]
 #
@@ -20,7 +22,6 @@ shift
 SSH=(ssh "$@" "$TARGET")
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-BINARY=${LAPS_BINARY:-$ROOT/build-openwrt-mt7621/lapsRelay}
 
 # OpenWrt has no sftp server by default, so copy through ssh instead of scp.
 # Files are written under a temporary name and then renamed into place.
@@ -29,8 +30,24 @@ put() { # local-file remote-path mode
 }
 
 ARCH=$("${SSH[@]}" '. /etc/openwrt_release; echo "$DISTRIB_ARCH"')
-if [[ $ARCH != mipsel_24kc ]]; then
-    echo "Router is '$ARCH', but this binary is for mipsel_24kc" >&2
+case $ARCH in
+    mipsel_24kc)
+        BUILD=mt7621
+        CACHE_MS=10000 # These routers have little memory
+        ;;
+    aarch64_*)
+        BUILD=arm64
+        CACHE_MS=60000
+        ;;
+    *)
+        echo "There is no laps build for router type '$ARCH'" >&2
+        exit 1
+        ;;
+esac
+
+BINARY=${LAPS_BINARY:-$ROOT/build-openwrt-$BUILD/lapsRelay}
+if [[ ! -f $BINARY ]]; then
+    echo "$BINARY not found. Build it with: make image-openwrt-$BUILD" >&2
     exit 1
 fi
 
@@ -40,7 +57,8 @@ put "$BINARY" /usr/bin/lapsRelay 755
 echo "Installing service"
 put "$ROOT/scripts/openwrt/laps.init" /etc/init.d/laps 755
 if ! "${SSH[@]}" '[ -f /etc/config/laps ]'; then
-    put "$ROOT/scripts/openwrt/laps.config" /etc/config/laps 644
+    put <(sed "s/option cache_duration .*/option cache_duration '$CACHE_MS'/" "$ROOT/scripts/openwrt/laps.config") \
+        /etc/config/laps 644
 fi
 
 "${SSH[@]}" 'sh -s' << 'END'
